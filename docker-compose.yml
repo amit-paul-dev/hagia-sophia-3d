@@ -1,0 +1,34 @@
+# ============================================================
+# Hagia Sophia 3D — Docker Compose Configuration
+# ============================================================
+# This file provides easy container launch with proper X11
+# forwarding for GUI display.
+#
+# Usage:
+#   docker-compose up --build
+#
+# IMPORTANT: Before running on Windows, start VcXsrv (XLaunch)
+# with "Disable access control" and "Native OpenGL" checked.
+# ============================================================
+
+services:
+  hagia-sophia:
+    build: .
+    container_name: hagia-sophia-3d
+    environment:
+      # DISPLAY setting:
+      # - Linux:   use $DISPLAY (usually :0)
+      # - Windows: use host.docker.internal:0.0 (VcXsrv)
+      # - macOS:   use host.docker.internal:0 (XQuartz)
+      - DISPLAY=${DISPLAY:-host.docker.internal:0.0}
+      - SDL_VIDEODRIVER=x11
+    volumes:
+      # Mount X11 socket for Linux hosts
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+    # GPU access for hardware-accelerated rendering (Linux)
+    devices:
+      - /dev/dri:/dev/dri
+    # Network mode for X11 access
+    network_mode: host
+    stdin_open: true
+    tty: true
