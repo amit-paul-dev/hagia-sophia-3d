@@ -1,394 +1,494 @@
 """
-renderer.py — OpenGL Rendering Pipeline
+renderer.py — Hybrid Fixed-Function + Modern-GL Renderer
 
-This is the ONLY module that makes OpenGL draw calls.
-All other modules prepare data; this module sends it to the GPU.
+Two-pass rendering when GLSL shaders are available:
+  Pass 1  Shadow map — render depth from sun's perspective into a 2048x2048 FBO
+  Pass 2  Main scene — per-pixel Blinn-Phong + shadow lookup via GLSL 1.20
 
-The hybrid approach:
-  1. Mesh objects store vertex data in Python lists (from utils.py)
-  2. This renderer compiles them into OpenGL display lists
-  3. Each frame, display lists are replayed with glCallList()
-  4. For future modern-GL conversion, replace this file:
-     - Display lists → VBOs/VAOs
-     - glLight/glMaterial → GLSL shaders
-     - gluLookAt → matrix uniform
+Falls back to the legacy fixed-function pipeline if shader compilation or
+FBO creation fails (shader_ok == False).
 
-Pipeline per frame:
-  1. glClear (clear color and depth buffers)
-  2. Set projection matrix (perspective)
-  3. Camera applies view matrix (gluLookAt)
-  4. Lighting applies light positions
-  5. For each display list: set material → glCallList()
-  6. Draw particles (GL_POINTS)
-  7. Draw fractal trees (GL_LINES)
-  8. Draw fractal patterns (GL_LINES/GL_TRIANGLES)
-  9. HUD draws 2D overlay
-
-Interaction with other modules:
-  - main.py creates Renderer and calls compile_scene() once,
-    then render_frame() every frame
-  - textures.py provides TextureManager for binding textures
-  - hagia_sophia.py provides Mesh objects to compile
-  - animation.py provides particle/chandelier data to render
-  - lighting.py provides light state (applied before rendering)
+Frame rendering order:
+  1. Shadow pass   (depth only, light POV)
+  2. Clear + camera setup
+  3. Lit geometry   (shader active)
+  4. Unlit geometry (trees, chandelier, particles, light shafts, stars)
+  5. HUD            (drawn by hud.py, orthographic)
 """
 
 import math
+import traceback
+import numpy as np
 from OpenGL.GL import *
-from OpenGL.GLU import *
-from utils import DOME_BASE_HEIGHT
+from OpenGL.GLU import gluPerspective, gluLookAt
+
+from shaders import ShaderManager
+
+# Labels drawn WITHOUT the lighting shader (unlit / special blend)
+_UNLIT_LABELS = frozenset({'trees'})
+
+# Shadow map resolution
+_SHADOW_SIZE = 2048
 
 
 class Renderer:
     """
-    Manages OpenGL display lists and draws the complete scene.
+    Manages scene rendering with optional modern-GL enhancements.
 
-    Lifecycle:
-      1. init_gl()        → Configure OpenGL state
-      2. compile_scene()  → Convert meshes to display lists
-      3. render_frame()   → Draw everything (called each frame)
-      4. cleanup()        → Delete display lists on exit
+    Attributes:
+      display_lists   list of (gl_list_id, label)
+      shader_ok       True when shaders + shadow FBO are available
     """
 
     def __init__(self):
-        self.display_lists = []   # [(display_list_id, mesh_name), ...]
-        self.chandelier_dl = None  # Separate for animation
-        self.tree_data = []       # Line segments for fractal trees
-        self.fractal_data = {}    # Sierpinski + Koch data
+        self.display_lists = []
+        self.width         = 1280
+        self.height        = 720
+        self.fog_enabled   = True
+        self.shader_ok     = False
+
+        self._shaders      = None
+        self._shadow_fbo   = 0
+        self._shadow_tex   = 0
+
+    # ==================================================================
+    # Initialisation
+    # ==================================================================
 
     def init_gl(self, width, height):
-        """
-        Configure OpenGL state machine.
-
-        This sets up:
-          - Depth testing (objects occlude correctly)
-          - Smooth shading (per-vertex color interpolation)
-          - Clear color (sky background)
-          - Blending (for transparent particles)
-          - Viewport and projection
-        """
+        """Set up core GL state, then attempt shader + FBO creation."""
         glEnable(GL_DEPTH_TEST)
         glDepthFunc(GL_LEQUAL)
+        # Face culling is disabled: the dome strips produce CW-wound triangles
+        # when viewed from directly above, so they would be incorrectly culled.
+        # All materials use GL_FRONT_AND_BACK so double-sided lighting is correct.
+        glDisable(GL_CULL_FACE)
 
-        glShadeModel(GL_SMOOTH)
-
-        glEnable(GL_NORMALIZE)  # Auto-normalize normals after scaling
-
-        glClearColor(0.55, 0.65, 0.8, 1.0)  # Sky blue background
-
-        # Blending for particles
         glEnable(GL_BLEND)
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
 
-        # Point size for particles
-        glPointSize(3.0)
-        glEnable(GL_POINT_SMOOTH)
+        glEnable(GL_TEXTURE_2D)
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE)
+        glShadeModel(GL_SMOOTH)
 
-        # Line width for tree branches
+        glPointSize(3.0)
         glLineWidth(1.5)
+        glClearColor(0.40, 0.55, 0.80, 1.0)
 
         self.resize(width, height)
 
-    def resize(self, width, height):
-        """
-        Update viewport and projection matrix when window resizes.
+        self._init_shaders_and_fbo()
 
-        Uses perspective projection with:
-          - 60° field of view (natural human vision range)
-          - Near plane at 0.5 (close objects still visible)
-          - Far plane at 500 (distant objects still rendered)
-        """
+    def _init_shaders_and_fbo(self):
+        """Compile shaders and create the shadow FBO. Non-fatal on failure."""
+        try:
+            sm = ShaderManager()
+            sm.init()
+            if not sm.ok:
+                return
+
+            fbo, tex = self._create_shadow_fbo(_SHADOW_SIZE)
+            if fbo == 0:
+                return
+
+            self._shaders    = sm
+            self._shadow_fbo = fbo
+            self._shadow_tex = tex
+            self.shader_ok   = True
+            print(f"[renderer] Shadow FBO created ({_SHADOW_SIZE}x{_SHADOW_SIZE}).")
+        except Exception:
+            traceback.print_exc()
+            print("[renderer] Shader/FBO init failed — using fixed-function fallback.")
+            self.shader_ok = False
+
+    @staticmethod
+    def _create_shadow_fbo(size):
+        """Create depth-only FBO + depth texture with hardware PCF."""
+        tex = glGenTextures(1)
+        glBindTexture(GL_TEXTURE_2D, tex)
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24,
+                     size, size, 0, GL_DEPTH_COMPONENT, GL_FLOAT, None)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+        # Hardware PCF: compare mode so shadow2D() returns 0/1
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE,
+                        GL_COMPARE_R_TO_TEXTURE)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL)
+        glBindTexture(GL_TEXTURE_2D, 0)
+
+        fbo = glGenFramebuffers(1)
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo)
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                               GL_TEXTURE_2D, tex, 0)
+        glDrawBuffer(GL_NONE)
+        glReadBuffer(GL_NONE)
+
+        status = glCheckFramebufferStatus(GL_FRAMEBUFFER)
+        glBindFramebuffer(GL_FRAMEBUFFER, 0)
+
+        if status != GL_FRAMEBUFFER_COMPLETE:
+            print(f"[renderer] FBO incomplete (status={status}).")
+            glDeleteTextures([tex])
+            glDeleteFramebuffers(1, [fbo])
+            return 0, 0
+
+        return fbo, tex
+
+    def resize(self, width, height):
         if height == 0:
             height = 1
-
+        self.width  = width
+        self.height = height
         glViewport(0, 0, width, height)
-
         glMatrixMode(GL_PROJECTION)
         glLoadIdentity()
-        gluPerspective(60.0, width / height, 0.5, 500.0)
+        gluPerspective(60.0, width / height, 0.5, 600.0)
+        glMatrixMode(GL_MODELVIEW)
+        glLoadIdentity()
+
+    # ==================================================================
+    # Scene compilation
+    # ==================================================================
+
+    def set_display_lists(self, display_list_ids):
+        self.display_lists = display_list_ids
+        print(f"Renderer: {len(self.display_lists)} display lists registered.")
+
+    # ==================================================================
+    # Per-frame rendering
+    # ==================================================================
+
+    def render_frame(self, camera, lighting, animations, texture_manager):
+        if self.shader_ok:
+            self._render_modern(camera, lighting, animations, texture_manager)
+        else:
+            self._render_fixed(camera, lighting, animations, texture_manager)
+
+    # ------------------------------------------------------------------
+    # Modern path (shader + shadow map)
+    # ------------------------------------------------------------------
+
+    def _render_modern(self, camera, lighting, animations, texture_manager):
+        sm = self._shaders
+
+        # ── Pass 1: shadow map ────────────────────────────────────────
+        light_view = lighting.get_light_view_matrix()
+        light_proj = lighting.get_light_projection()
+        light_vp   = light_proj @ light_view
+
+        glBindFramebuffer(GL_FRAMEBUFFER, self._shadow_fbo)
+        glViewport(0, 0, _SHADOW_SIZE, _SHADOW_SIZE)
+        glClear(GL_DEPTH_BUFFER_BIT)
+
+        # Disable colour writes and face culling quirks for shadow pass
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE)
+        glDisable(GL_BLEND)
+
+        # Set matrices via fixed-function (ftransform() reads them)
+        glMatrixMode(GL_PROJECTION)
+        glPushMatrix()
+        glLoadMatrixf(light_proj.T.astype(np.float32))
 
         glMatrixMode(GL_MODELVIEW)
-
-    def compile_scene(self, meshes, tree_data, fractal_data, texture_manager):
-        """
-        Compile all mesh geometry into OpenGL display lists.
-
-        A display list is a pre-compiled batch of GL commands.
-        It's like recording a macro: you record once, then "play"
-        it each frame for fast rendering.
-
-        For each mesh:
-          1. Begin recording (glNewList)
-          2. Bind texture
-          3. Set material properties
-          4. Draw all triangles (glBegin/glVertex3f/glEnd)
-          5. End recording (glEndList)
-
-        This is the step that would change for modern GL:
-        instead of display lists, you'd create VBO/VAO pairs.
-
-        Args:
-            meshes: List of Mesh objects from hagia_sophia.py
-            tree_data: List of tree line-segment lists from fractals.py
-            fractal_data: Dict with sierpinski/koch data
-            texture_manager: TextureManager for texture binding
-        """
-        print("Compiling display lists...")
-        self.display_lists = []
-
-        for mesh in meshes:
-            dl = glGenLists(1)
-            glNewList(dl, GL_COMPILE)
-
-            # Set material for this mesh
-            self._set_material_for_texture(mesh.texture_name)
-
-            # Bind texture
-            texture_manager.bind(mesh.texture_name)
-
-            # Draw all triangles
-            glBegin(GL_TRIANGLES)
-            for i0, i1, i2 in mesh.indices:
-                for idx in (i0, i1, i2):
-                    if idx < len(mesh.normals):
-                        glNormal3f(*mesh.normals[idx])
-                    if idx < len(mesh.texcoords):
-                        glTexCoord2f(*mesh.texcoords[idx])
-                    if idx < len(mesh.vertices):
-                        glVertex3f(*mesh.vertices[idx])
-            glEnd()
-
-            glEndList()
-            self.display_lists.append((dl, mesh.name))
-
-        self.tree_data = tree_data
-        self.fractal_data = fractal_data
-
-        print(f"  Compiled {len(self.display_lists)} display lists.")
-
-    def _set_material_for_texture(self, texture_name):
-        """
-        Set OpenGL material properties based on texture type.
-
-        Different surfaces have different reflectance properties:
-          - Marble: shiny, high specular
-          - Stone: rough, low specular
-          - Gold: warm color, medium specular
-          - Dark stone: very rough, minimal specular
-        """
-        if 'marble' in texture_name:
-            glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT,   [0.3, 0.3, 0.3, 1.0])
-            glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE,   [0.9, 0.88, 0.85, 1.0])
-            glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR,  [0.6, 0.6, 0.55, 1.0])
-            glMaterialf(GL_FRONT_AND_BACK,  GL_SHININESS, 60.0)
-        elif 'gold' in texture_name or 'dome' in texture_name:
-            glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT,   [0.3, 0.25, 0.1, 1.0])
-            glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE,   [0.8, 0.7, 0.3, 1.0])
-            glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR,  [0.5, 0.45, 0.2, 1.0])
-            glMaterialf(GL_FRONT_AND_BACK,  GL_SHININESS, 40.0)
-        elif 'dark' in texture_name:
-            glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT,   [0.15, 0.15, 0.15, 1.0])
-            glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE,   [0.5, 0.48, 0.45, 1.0])
-            glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR,  [0.1, 0.1, 0.1, 1.0])
-            glMaterialf(GL_FRONT_AND_BACK,  GL_SHININESS, 10.0)
-        elif 'grass' in texture_name:
-            glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT,   [0.1, 0.2, 0.05, 1.0])
-            glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE,   [0.3, 0.55, 0.2, 1.0])
-            glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR,  [0.05, 0.05, 0.05, 1.0])
-            glMaterialf(GL_FRONT_AND_BACK,  GL_SHININESS, 5.0)
-        else:
-            # Default stone
-            glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT,   [0.2, 0.18, 0.15, 1.0])
-            glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE,   [0.7, 0.65, 0.6, 1.0])
-            glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR,  [0.2, 0.2, 0.18, 1.0])
-            glMaterialf(GL_FRONT_AND_BACK,  GL_SHININESS, 20.0)
-
-    def render_frame(self, animations):
-        """
-        Render one complete frame.
-
-        Args:
-            animations: AnimationManager (for particles, chandelier)
-        """
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
-
-        # Draw all static building geometry
-        for dl, name in self.display_lists:
-            glCallList(dl)
-
-        # Draw chandelier at animated position
-        self._render_chandelier(animations.chandelier)
-
-        # Draw particles
-        self._render_particles(animations.particles)
-        self._render_fountain(animations.fountain)
-
-        # Draw fractal trees
-        self._render_trees()
-
-        # Draw fractal patterns
-        self._render_fractals()
-
-    def _render_chandelier(self, chandelier):
-        """
-        Draw a simple chandelier at the animated position.
-
-        The chandelier is rendered as a circle of small cubes
-        connected by lines to a central point, offset by the
-        pendulum animation.
-        """
-        pos = chandelier.get_position()
-
-        glDisable(GL_TEXTURE_2D)
-        glDisable(GL_LIGHTING)
-
         glPushMatrix()
-        glTranslatef(pos[0], pos[1], pos[2])
+        glLoadMatrixf(light_view.T.astype(np.float32))
 
-        # Chandelier ring
-        glColor4f(0.85, 0.75, 0.3, 1.0)  # Gold color
-        glLineWidth(2.0)
-        glBegin(GL_LINE_LOOP)
-        for i in range(16):
-            angle = 2 * math.pi * i / 16
-            glVertex3f(3.0 * math.cos(angle), 0, 3.0 * math.sin(angle))
-        glEnd()
+        sm.use_depth()
 
-        # Spokes
-        glBegin(GL_LINES)
-        for i in range(8):
-            angle = 2 * math.pi * i / 8
-            glVertex3f(0, 0, 0)
-            glVertex3f(3.0 * math.cos(angle), 0, 3.0 * math.sin(angle))
-        glEnd()
+        # Draw all lit geometry into the shadow map
+        for (lid, label) in self.display_lists:
+            if label in _UNLIT_LABELS or label == 'chandelier_frame':
+                continue
+            glCallList(lid)
 
-        # Candle lights (small points)
-        glPointSize(6.0)
-        glColor4f(1.0, 0.95, 0.6, 1.0)  # Warm light
-        glBegin(GL_POINTS)
-        for i in range(16):
-            angle = 2 * math.pi * i / 16
-            glVertex3f(3.0 * math.cos(angle), -0.2, 3.0 * math.sin(angle))
-        glEnd()
+        sm.use_none()
 
-        # Hanging chain to ceiling
-        glColor4f(0.5, 0.45, 0.2, 1.0)
-        glBegin(GL_LINES)
-        glVertex3f(0, 0, 0)
-        glVertex3f(-pos[0], DOME_BASE_HEIGHT - pos[1] + 2, -pos[2])
-        glEnd()
-
+        # Restore matrices
+        glMatrixMode(GL_PROJECTION)
+        glPopMatrix()
+        glMatrixMode(GL_MODELVIEW)
         glPopMatrix()
 
-        glLineWidth(1.5)
-        glPointSize(3.0)
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE)
+        glEnable(GL_BLEND)
+        glBindFramebuffer(GL_FRAMEBUFFER, 0)
+
+        # ── Pass 2: main scene with shader ────────────────────────────
+        sc = lighting.sky_color
+        sky_r = min(1.0, 0.08 + sc[0] * 0.92)
+        sky_g = min(1.0, 0.08 + sc[1] * 0.92)
+        sky_b = min(1.0, 0.08 + sc[2] * 0.92)
+        glClearColor(sky_r, sky_g, sky_b, 1.0)
+
+        glViewport(0, 0, self.width, self.height)
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+
+        # Camera view matrix
+        glMatrixMode(GL_MODELVIEW)
+        glLoadIdentity()
+        pos    = camera.position
+        target = pos + camera.front
+        gluLookAt(pos[0], pos[1], pos[2],
+                  target[0], target[1], target[2],
+                  0.0, 1.0, 0.0)
+
+        # Fixed-function lighting still applied (needed by glFrontMaterial
+        # in the shader to read material properties via compatibility)
         glEnable(GL_LIGHTING)
+        glEnable(GL_NORMALIZE)
 
-    def _render_particles(self, particle_system):
-        """
-        Draw dust particles as semi-transparent points.
-        Particles are rendered with lighting disabled so they
-        appear as self-illuminated specks.
-        """
-        glDisable(GL_TEXTURE_2D)
+        # Compute inverse camera view matrix for world-space recovery
+        cam_view = np.zeros((4, 4), dtype=np.float32)
+        glGetFloatv(GL_MODELVIEW_MATRIX, cam_view)
+        cam_view = cam_view.T  # GL stores column-major
+        try:
+            inv_view = np.linalg.inv(cam_view).astype(np.float32)
+        except np.linalg.LinAlgError:
+            inv_view = np.identity(4, dtype=np.float32)
+
+        # Bias matrix: maps [-1,1] clip coords to [0,1] texcoords
+        bias = np.array([
+            [0.5, 0.0, 0.0, 0.5],
+            [0.0, 0.5, 0.0, 0.5],
+            [0.0, 0.0, 0.5, 0.5],
+            [0.0, 0.0, 0.0, 1.0],
+        ], dtype=np.float32)
+        shadow_matrix = (bias @ light_vp).astype(np.float32)
+
+        # Activate main shader and upload uniforms
+        sm.use_main()
+
+        # Matrices
+        sm.set_mat4('u_shadow_matrix', shadow_matrix.flatten('C'))
+        sm.set_mat4('u_inv_view', inv_view.flatten('C'))
+
+        # Shadow texture on unit 1
+        glActiveTexture(GL_TEXTURE1)
+        glBindTexture(GL_TEXTURE_2D, self._shadow_tex)
+        sm.set_int('u_shadow_map', 1)
+
+        # Scene texture on unit 0
+        glActiveTexture(GL_TEXTURE0)
+        sm.set_int('u_texture', 0)
+        sm.set_int('u_use_texture', 1)
+
+        # Sun
+        sd = lighting.get_sun_direction()
+        sc_sun = lighting.get_sun_color()
+        sa = lighting.get_sun_ambient()
+        sm.set_vec3('u_sun_dir',     sd[0], sd[1], sd[2])
+        sm.set_vec3('u_sun_color',   sc_sun[0], sc_sun[1], sc_sun[2])
+        sm.set_vec3('u_sun_ambient', sa[0], sa[1], sa[2])
+
+        # Camera position
+        sm.set_vec3('u_view_pos', pos[0], pos[1], pos[2])
+
+        # Point lights
+        lights = lighting.get_interior_lights()
+        sm.set_int('u_num_lights', len(lights))
+        for i, lt in enumerate(lights):
+            pfx = f'u_lights[{i}]'
+            p = lt['position']
+            c = lt['color']
+            sm.set_vec3(pfx + '.position',      p[0], p[1], p[2])
+            sm.set_vec3(pfx + '.color',          c[0], c[1], c[2])
+            sm.set_float(pfx + '.constant_att',  lt['constant'])
+            sm.set_float(pfx + '.linear_att',    lt['linear'])
+            sm.set_float(pfx + '.quadratic_att', lt['quadratic'])
+
+        # Fog
+        sm.set_int('u_use_fog', 1 if lighting.fog_enabled else 0)
+        sm.set_float('u_fog_density', 0.004)
+        fc = lighting.fog_color
+        sm.set_vec3('u_fog_color', fc[0], fc[1], fc[2])
+
+        # Draw lit geometry
+        glEnable(GL_TEXTURE_2D)
+        glColor4f(1.0, 1.0, 1.0, 1.0)
+        for (lid, label) in self.display_lists:
+            if label in _UNLIT_LABELS or label == 'chandelier_frame':
+                continue
+            glCallList(lid)
+
+        sm.use_none()  # back to fixed-function for unlit stuff
+
+        # ── Chandelier (with model transform) ─────────────────────────
+        cpos = animations.chandelier.get_position()
+        glPushMatrix()
+        glTranslatef(cpos[0], cpos[1], cpos[2])
+        for (lid, label) in self.display_lists:
+            if label == 'chandelier_frame':
+                glCallList(lid)
+                break
+        glPopMatrix()
+        lighting.update_chandelier_position([cpos[0], cpos[1], cpos[2]])
+
+        # ── Unlit display lists (trees, etc.) ─────────────────────────
+        for (lid, label) in self.display_lists:
+            if label in _UNLIT_LABELS:
+                glCallList(lid)
+
+        # ── Particles ─────────────────────────────────────────────────
+        self._draw_particles(animations.particles)
+
+        # ── Light shafts ──────────────────────────────────────────────
+        if lighting.sun_angle > 10 and lighting.sun_angle < 170:
+            self._draw_light_shafts(lighting)
+
+        # ── Stars (night) ─────────────────────────────────────────────
+        if lighting.sun_angle < 10 or lighting.sun_angle > 170:
+            self._draw_stars(animations.day_night)
+
         glDisable(GL_LIGHTING)
+        glDisable(GL_TEXTURE_2D)
+        # Ensure texture unit 0 is active for HUD
+        glActiveTexture(GL_TEXTURE0)
 
+    # ------------------------------------------------------------------
+    # Fixed-function fallback (unchanged from original)
+    # ------------------------------------------------------------------
+
+    def _render_fixed(self, camera, lighting, animations, texture_manager):
+        sc = lighting.sky_color
+        sky_r = min(1.0, 0.08 + sc[0] * 0.92)
+        sky_g = min(1.0, 0.08 + sc[1] * 0.92)
+        sky_b = min(1.0, 0.08 + sc[2] * 0.92)
+        glClearColor(sky_r, sky_g, sky_b, 1.0)
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+
+        glMatrixMode(GL_MODELVIEW)
+        glLoadIdentity()
+        pos    = camera.position
+        target = pos + camera.front
+        gluLookAt(pos[0], pos[1], pos[2],
+                  target[0], target[1], target[2],
+                  0.0, 1.0, 0.0)
+
+        glEnable(GL_LIGHTING)
+        glEnable(GL_NORMALIZE)
+
+        glEnable(GL_TEXTURE_2D)
+        glColor4f(1.0, 1.0, 1.0, 1.0)
+        for (lid, label) in self.display_lists:
+            if label == 'chandelier_frame':
+                continue
+            glCallList(lid)
+
+        cpos = animations.chandelier.get_position()
+        glPushMatrix()
+        glTranslatef(cpos[0], cpos[1], cpos[2])
+        for (lid, label) in self.display_lists:
+            if label == 'chandelier_frame':
+                glCallList(lid)
+                break
+        glPopMatrix()
+        lighting.update_chandelier_position([cpos[0], cpos[1], cpos[2]])
+
+        self._draw_particles(animations.particles)
+
+        if lighting.sun_angle > 10 and lighting.sun_angle < 170:
+            self._draw_light_shafts(lighting)
+
+        if lighting.sun_angle < 10 or lighting.sun_angle > 170:
+            self._draw_stars(animations.day_night)
+
+        glDisable(GL_LIGHTING)
+        glDisable(GL_TEXTURE_2D)
+
+    # ==================================================================
+    # Shared helpers (used by both paths)
+    # ==================================================================
+
+    def _draw_particles(self, particle_system):
+        glDisable(GL_LIGHTING)
+        glDisable(GL_TEXTURE_2D)
+        glPointSize(2.5)
         particles = particle_system.get_particles()
-
         glBegin(GL_POINTS)
         for p in particles:
-            # Fade based on life
-            alpha = max(0.1, 1.0 - (p['life'] % 1.0) * 0.5)
-            glColor4f(1.0, 0.95, 0.8, alpha * 0.6)
+            life  = p['life']
+            alpha = min(0.7, (1.0 - (life % 1.0) * 0.4))
+            glColor4f(0.98, 0.94, 0.85, alpha * 0.5)
             glVertex3f(*p['pos'])
         glEnd()
-
+        glPointSize(3.0)
+        glColor4f(1, 1, 1, 1)
         glEnable(GL_LIGHTING)
 
-    def _render_fountain(self, fountain):
-        """
-        Draw water particles as blue-ish semi-transparent points.
-        """
-        glDisable(GL_TEXTURE_2D)
+    def _draw_light_shafts(self, lighting):
+        from utils import DOME_RADIUS, DRUM_BASE, DRUM_HEIGHT, DRUM_WINDOWS, FLOOR_Y
+
         glDisable(GL_LIGHTING)
+        glDisable(GL_TEXTURE_2D)
+        glDepthMask(GL_FALSE)
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE)
 
-        particles = fountain.get_particles()
+        n  = DRUM_WINDOWS
+        r  = DOME_RADIUS
+        yb = DRUM_BASE + DRUM_HEIGHT * 0.5
+        yf = FLOOR_Y + 0.5
 
-        glPointSize(4.0)
+        sun_rad = math.radians(lighting.sun_angle)
+        sun_dir = (math.cos(sun_rad), 0.0, math.sin(sun_rad))
+
+        for i in range(n):
+            theta = 2 * math.pi * i / n
+            wx = r * math.cos(theta)
+            wz = r * math.sin(theta)
+            dot = wx * sun_dir[0] + wz * sun_dir[2]
+            if dot < 0.3:
+                continue
+            tx = -math.sin(theta) * 0.8
+            tz =  math.cos(theta) * 0.8
+            alpha = 0.05 * min(1.0, dot)
+            glBegin(GL_QUADS)
+            glColor4f(1.0, 0.96, 0.80, alpha)
+            glVertex3f(wx - tx, yb, wz - tz)
+            glVertex3f(wx + tx, yb, wz + tz)
+            glVertex3f(wx * 0.3 + tx, yf, wz * 0.3 + tz)
+            glVertex3f(wx * 0.3 - tx, yf, wz * 0.3 - tz)
+            glEnd()
+
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+        glDepthMask(GL_TRUE)
+        glColor4f(1, 1, 1, 1)
+        glEnable(GL_LIGHTING)
+
+    def _draw_stars(self, day_night):
+        glDisable(GL_LIGHTING)
+        glDisable(GL_TEXTURE_2D)
+        glPointSize(2.0)
+        stars = day_night.get_stars()
         glBegin(GL_POINTS)
-        for p in particles:
-            alpha = max(0.1, 1.0 - p['life'] / 3.0)
-            glColor4f(0.5, 0.7, 0.95, alpha * 0.7)
-            glVertex3f(*p['pos'])
+        for sx, sy, sz, brightness in stars:
+            glColor4f(brightness, brightness, brightness * 0.95, 1.0)
+            glVertex3f(sx, sy, sz)
         glEnd()
+
+        moon_pos, moon_brightness = day_night.get_moon()
+        if moon_brightness > 0.1:
+            mx, my, mz = moon_pos
+            glPointSize(max(4.0, 8.0 * moon_brightness))
+            glBegin(GL_POINTS)
+            glColor4f(0.95, 0.95, 0.88, moon_brightness)
+            glVertex3f(mx, my, mz)
+            glEnd()
 
         glPointSize(3.0)
+        glColor4f(1, 1, 1, 1)
         glEnable(GL_LIGHTING)
 
-    def _render_trees(self):
-        """
-        Draw fractal trees as colored line segments.
-
-        Branch color fades from brown (trunk) to green (tips)
-        based on the branching depth.
-        """
-        glDisable(GL_TEXTURE_2D)
-        glDisable(GL_LIGHTING)
-        glLineWidth(1.0)
-
-        for tree_segments in self.tree_data:
-            max_depth = max(seg[2] for seg in tree_segments) if tree_segments else 1
-
-            glBegin(GL_LINES)
-            for start, end, depth in tree_segments:
-                # Interpolate color: brown trunk → green leaves
-                t = depth / max(max_depth, 1)
-                r = 0.4 * (1 - t) + 0.1 * t
-                g = 0.25 * (1 - t) + 0.6 * t
-                b = 0.1 * (1 - t) + 0.15 * t
-
-                glColor4f(r, g, b, 1.0)
-                glVertex3f(*start)
-                glVertex3f(*end)
-            glEnd()
-
-        glLineWidth(1.5)
-        glEnable(GL_LIGHTING)
-
-    def _render_fractals(self):
-        """
-        Draw Sierpinski triangle and Koch snowflake patterns.
-        These are decorative ground patterns near the entrance.
-        """
-        glDisable(GL_TEXTURE_2D)
-        glDisable(GL_LIGHTING)
-
-        # Sierpinski triangle
-        sierpinski = self.fractal_data.get('sierpinski', [])
-        if sierpinski:
-            glColor4f(0.6, 0.5, 0.35, 0.8)  # Sandstone color
-            glBegin(GL_TRIANGLES)
-            for p1, p2, p3 in sierpinski:
-                glVertex3f(*p1)
-                glVertex3f(*p2)
-                glVertex3f(*p3)
-            glEnd()
-
-        # Koch snowflake
-        koch = self.fractal_data.get('koch', [])
-        if koch:
-            glColor4f(0.5, 0.55, 0.6, 0.8)  # Gray stone color
-            glLineWidth(2.0)
-            glBegin(GL_LINE_LOOP)
-            for pt in koch:
-                glVertex3f(*pt)
-            glEnd()
-            glLineWidth(1.5)
-
-        glEnable(GL_LIGHTING)
+    # ==================================================================
+    # Cleanup
+    # ==================================================================
 
     def cleanup(self):
-        """Delete all display lists to free GPU memory."""
-        for dl, _ in self.display_lists:
-            glDeleteLists(dl, 1)
+        for (lid, _) in self.display_lists:
+            glDeleteLists(lid, 1)
         self.display_lists.clear()
+        if self._shadow_fbo:
+            glDeleteFramebuffers(1, [self._shadow_fbo])
+        if self._shadow_tex:
+            glDeleteTextures([self._shadow_tex])

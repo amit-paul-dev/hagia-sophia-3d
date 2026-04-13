@@ -1,886 +1,1448 @@
 """
-hagia_sophia.py — Hagia Sophia Building Geometry
+hagia_sophia.py — Hagia Sophia Building Geometry (Fixed-Function OpenGL)
 
-This is the CORE geometry module. It procedurally constructs the
-entire Hagia Sophia model using the primitive functions from utils.py.
+Each major building element is compiled into an OpenGL display list.
+build(texture_manager) returns a list of display-list IDs.
+The renderer calls glCallList(id) for each ID every frame.
 
-Architecture breakdown:
-  ┌─────────────────────────────────────────────┐
-  │                  MAIN DOME                   │  y=30 → y=45
-  │               (hemisphere r=15)              │
-  ├──────┬──────────────────────────────┬───────┤
-  │SEMI  │           DRUM              │ SEMI  │  y=24 → y=30
-  │DOME  │     (cylinder r=16)         │ DOME  │
-  │WEST  │                             │ EAST  │
-  ├──────┴──────────────────────────────┴───────┤
-  │              MAIN WALLS                      │  y=0 → y=24
-  │   ┌──COLUMNS──┐   ┌──COLUMNS──┐             │
-  │   │           │   │           │              │
-  │   │   ARCHES  │   │   ARCHES  │              │
-  │   └───────────┘   └───────────┘              │
-  ├──────────────────────────────────────────────┤
-  │              FLOOR                           │  y=0
-  └──────────────────────────────────────────────┘
+Coordinate system (1 unit ≈ 1 metre):
+  +X = North   (building width)
+  +Y = Up
+  +Z = East    (building length)
+  Main entrance (Imperial Gate) faces West (−Z).
 
-  MINARETS at four corners (cylinders + cones)
-  BUTTRESSES on north/south exterior walls
-  FRACTAL TREES in courtyard
-  GROUND PLANE extends 200 units
-
-Coordinate system:
-  X = North(+) / South(-)
-  Y = Up(+) / Down(-)
-  Z = East(+) / West(-)
-  Building centered at origin, entrance on west (-Z)
-
-Interaction with other modules:
-  - utils.py provides Mesh class and create_* primitives
-  - curves.py provides Bezier arch generation
-  - fractals.py provides L-system tree generation
-  - renderer.py compiles these meshes into display lists
-  - main.py creates a HagiaSophia instance and calls build()
+Construction order inside build():
+  Ground & courtyard
+  Exterior walls (N, S, E, W, narthex)
+  Main dome shell (exterior + interior)
+  Drum (exterior, 40-window cylinder)
+  Semi-domes (2 main + 4 small)
+  Four minarets
+  Twelve buttresses
+  Interior: floor, omphalion, columns, piers, great arches,
+            pendentives, gallery, gallery parapet
 """
 
 import math
-from utils import (
-    Mesh, create_box, create_cylinder, create_dome,
-    create_semi_dome, create_cone, create_quad,
-    WALL_HEIGHT, WALL_THICKNESS, DOME_RADIUS, DOME_BASE_HEIGHT,
-    DOME_SEGMENTS, DRUM_RADIUS, DRUM_HEIGHT, DRUM_BASE,
-    SEMI_DOME_RADIUS, SEMI_DOME_OFFSET, MINARET_RADIUS,
-    MINARET_HEIGHT, MINARET_CAP_HEIGHT, MINARET_POSITIONS,
-    COLUMN_RADIUS, COLUMN_HEIGHT, NUM_COLUMNS_PER_SIDE,
-    COLUMN_SPACING, COLUMN_X_OFFSET, FLOOR_SIZE,
-    BUILDING_LENGTH, BUILDING_WIDTH,
+from OpenGL.GL import (
+    glNewList, glEndList, glCallList, glGenLists,
+    glPushMatrix, glPopMatrix, glTranslatef, glRotatef, glScalef,
+    glEnable, glDisable, GL_TEXTURE_2D, GL_LIGHTING,
+    glBindTexture, GL_TEXTURE_2D as TEX2D,
+    glBegin, glEnd, glVertex3f, glNormal3f, glTexCoord2f,
+    GL_QUADS, GL_TRIANGLES, GL_TRIANGLE_FAN, GL_TRIANGLE_STRIP,
+    GL_COMPILE, GL_LINES,
+    glColor3f, glColor4f,
+    glMaterialfv, glMaterialf,
+    GL_FRONT_AND_BACK, GL_AMBIENT, GL_DIFFUSE, GL_SPECULAR,
+    GL_SHININESS, GL_EMISSION,
 )
-from curves import bezier_arch_points, generate_arch_mesh_from_points
-from fractals import generate_tree, sierpinski_triangle, koch_snowflake_points
+from utils import (
+    NAVE_LENGTH, NAVE_WIDTH, WALL_HEIGHT, WALL_THICKNESS,
+    DOME_RADIUS, DOME_BASE_HEIGHT, DOME_APEX, DOME_SEGMENTS,
+    DRUM_BASE, DRUM_HEIGHT, DRUM_RADIUS, DRUM_WINDOWS,
+    SEMI_DOME_RADIUS, SEMI_DOME_BASE, SEMI_DOME_APEX, SEMI_DOME_OFFSET_Z,
+    SMALL_DOME_RADIUS, SMALL_DOME_BASE,
+    MINARET_HEIGHT, MINARET_BASE_H, MINARET_BASE_RADIUS,
+    MINARET_SHAFT_R_BOT, MINARET_SHAFT_R_TOP, MINARET_SPIRE_H,
+    MINARET_NECK_H, MINARET_POSITIONS, MINARET_SEREFE,
+    COLUMN_R_GROUND, COLUMN_H_GROUND, COLUMN_R_GALLERY, COLUMN_H_GALLERY,
+    GALLERY_FLOOR_Y, NAVE_COL_Z, NAVE_COL_X_OFFSET,
+    PIER_SIZE, PIER_H, PIER_OFFSET,
+    NARTHEX_DEPTH, EXONARTHEX_DEPTH, NARTHEX_H,
+    COURTYARD_Z_OFFSET, COURTYARD_LENGTH, COURTYARD_WIDTH,
+    FLOOR_Y, GROUND_SIZE, OMPHALION_R,
+    SEG_HIGH, SEG_MED, SEG_LOW, SEG_OCT,
+    set_material_marble_white, set_material_marble_green,
+    set_material_porphyry, set_material_gold_mosaic,
+    set_material_stone, set_material_wood,
+    gl_draw_box, gl_draw_cylinder, gl_draw_dome, gl_draw_semi_dome,
+    gl_draw_cone, gl_draw_disk, gl_draw_arch,
+    gl_draw_octagonal_column, gl_draw_ring, gl_draw_quad,
+)
 
 
 class HagiaSophia:
     """
-    Complete Hagia Sophia 3D model builder.
+    Builds the complete Hagia Sophia model as OpenGL display lists.
 
-    Usage:
-        model = HagiaSophia()
-        meshes, trees, fractals = model.build()
-        # meshes:   list of Mesh objects for textured rendering
-        # trees:    list of tree line-segment data for GL_LINES
-        # fractals: dict with sierpinski and koch data for GL_LINES/GL_TRIANGLES
+    Usage::
+        model = HagiaSophia(texture_manager)
+        display_list_ids = model.build()
+        # Pass display_list_ids to Renderer.
+
+    The build() method must be called after GL context is initialised
+    and after texture_manager.init_textures() has been called.
     """
 
-    def __init__(self):
-        self.meshes = []
-        self.trees = []
-        self.fractal_data = {}
+    def __init__(self, texture_manager):
+        self.tm  = texture_manager
+        self.ids = []   # Accumulated display-list IDs
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
 
     def build(self):
         """
-        Construct all geometry and return renderable data.
-
-        Building steps (in order):
-          1. Ground plane and floor
-          2. Main walls (N, S, E, W)
-          3. Roof slabs (aisle and apse roofs)
-          4. Semi-dome connection walls (fill gaps below apses)
-          5. Buttresses (exterior structural support)
-          6. Drum (cylindrical base for the dome)
-          7. Main dome (hemisphere)
-          8. Semi-domes (east and west apses)
-          9. Minarets (4 corner towers with conical caps)
-          10. Internal columns (two rows)
-          11. Arches (Bezier curve profiles)
-          12. Entrance/narthex
-          13. Decorative elements
-          14. Fractal trees (L-system)
-          15. Fractal patterns (Sierpinski, Koch)
-
-        Returns:
-            (meshes, trees, fractal_data) tuple
+        Compile all building geometry into display lists.
+        Returns list of (display_list_id, label) tuples.
         """
         print("Building Hagia Sophia geometry...")
 
         self._build_ground()
-        print("  [OK] Ground plane")
-
-        self._build_floor()
-        print("  [OK] Interior floor")
-
-        self._build_main_walls()
-        print("  [OK] Main walls")
-
-        self._build_roof()
-        print("  [OK] Roof slabs")
-
-        self._build_semi_dome_connections()
-        print("  [OK] Semi-dome connecting walls")
-
-        self._build_buttresses()
-        print("  [OK] Buttresses")
-
-        self._build_drum()
-        print("  [OK] Drum")
-
-        self._build_main_dome()
-        print("  [OK] Main dome")
-
-        self._build_semi_domes()
-        print("  [OK] Semi-domes")
-
-        self._build_minarets()
-        print("  [OK] Minarets")
-
-        self._build_columns()
-        print("  [OK] Columns")
-
-        self._build_arches()
-        print("  [OK] Arches")
-
-        self._build_entrance()
-        print("  [OK] Entrance/narthex")
-
-        self._build_interior_details()
-        print("  [OK] Interior details")
-
+        self._build_trees()
         self._build_courtyard()
-        print("  [OK] Courtyard")
+        self._build_exterior_walls()
+        self._build_narthex()
+        self._build_roof_ceiling()
+        self._build_drum_exterior()
+        self._build_dome_exterior()
+        self._build_dome_interior()
+        self._build_semi_domes()
+        self._build_minarets()
+        self._build_buttresses()
+        self._build_interior_floor()
+        self._build_piers()
+        self._build_great_arches()
+        self._build_nave_columns()
+        self._build_gallery()
+        self._build_pendentives()
 
-        self._build_fractal_trees()
-        print("  [OK] Fractal trees")
+        print(f"  {len(self.ids)} display lists compiled.")
+        return self.ids
 
-        self._build_fractal_patterns()
-        print("  [OK] Fractal patterns")
-
-        total_verts = sum(m.vertex_count() for m in self.meshes)
-        total_tris = sum(m.triangle_count() for m in self.meshes)
-        print(f"\nGeometry complete: {len(self.meshes)} meshes, "
-              f"{total_verts} vertices, {total_tris} triangles")
-
-        return self.meshes, self.trees, self.fractal_data
-
-    # ============================================================
-    # Ground and Floor
-    # ============================================================
+    # ------------------------------------------------------------------
+    # Ground and courtyard
+    # ------------------------------------------------------------------
 
     def _build_ground(self):
-        """Large ground plane extending around the building."""
-        s = FLOOR_SIZE
-        ground = create_quad(
-            'ground',
-            [(-s, -0.1, -s), (s, -0.1, -s), (s, -0.1, s), (-s, -0.1, s)],
-            (0, 1, 0),
-            texture_name='grass',
-            tex_scale=10.0,
-        )
-        self.meshes.append(ground)
-
-    def _build_floor(self):
-        """Interior marble floor."""
-        hw = BUILDING_WIDTH / 2 - WALL_THICKNESS
-        hl = BUILDING_LENGTH / 2 - WALL_THICKNESS
-        floor = create_quad(
-            'floor',
-            [(-hw, 0.01, -hl), (hw, 0.01, -hl),
-             (hw, 0.01, hl), (-hw, 0.01, hl)],
-            (0, 1, 0),
-            texture_name='marble_floor',
-            tex_scale=8.0,
-        )
-        self.meshes.append(floor)
-
-    # ============================================================
-    # Main Walls
-    # ============================================================
-
-    def _build_main_walls(self):
         """
-        Create the four main walls of the rectangular nave.
-        The west wall has an entrance opening.
+        Two-zone ground plane:
+          1. Grass everywhere (full GROUND_SIZE × GROUND_SIZE quad)
+          2. Stone pavement overdrawn at y+0.01 within 80 units of origin
         """
-        hw = BUILDING_WIDTH / 2
-        hl = BUILDING_LENGTH / 2
-        t = WALL_THICKNESS
-        h = WALL_HEIGHT
+        lid = glGenLists(1)
+        glNewList(lid, GL_COMPILE)
+        glEnable(GL_TEXTURE_2D)
 
-        # North wall (full, x = +hw-t to +hw)
-        self.meshes.append(create_box(
-            'north_wall', hw - t, 0, -hl, hw, h, hl,
-            texture_name='stone', tex_scale=8.0,
-        ))
+        s = GROUND_SIZE / 2.0
+        y = FLOOR_Y
 
-        # South wall (full, x = -hw to -hw+t)
-        self.meshes.append(create_box(
-            'south_wall', -hw, 0, -hl, -hw + t, h, hl,
-            texture_name='stone', tex_scale=8.0,
-        ))
+        glColor3f(1, 1, 1)   # ensure vertex color is white for shader
 
-        # East wall (full)
-        self.meshes.append(create_box(
-            'east_wall', -hw, 0, hl - t, hw, h, hl,
-            texture_name='stone', tex_scale=8.0,
-        ))
+        # --- Outer grass zone (full ground) ---
+        glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT,  [0.08, 0.18, 0.05, 1.0])
+        glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE,  [0.25, 0.52, 0.18, 1.0])
+        glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, [0.04, 0.06, 0.02, 1.0])
+        glMaterialf (GL_FRONT_AND_BACK, GL_SHININESS,  3.0)
+        glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, [0.0, 0.0, 0.0, 1.0])
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('grass'))
+        scale_grass = GROUND_SIZE / 20.0   # tile 20×
+        # Winding: (x0,z0),(x0,z1),(x1,z1),(x1,z0) → cross product gives +Y normal (front face up)
+        glBegin(GL_QUADS)
+        glNormal3f(0, 1, 0)
+        glTexCoord2f(0, 0);                        glVertex3f(-s, y, -s)
+        glTexCoord2f(0, scale_grass);              glVertex3f(-s, y,  s)
+        glTexCoord2f(scale_grass, scale_grass);    glVertex3f( s, y,  s)
+        glTexCoord2f(scale_grass, 0);              glVertex3f( s, y, -s)
+        glEnd()
 
-        # West wall — split into two sections with entrance gap in center
-        entrance_half_w = 6.0  # 12m wide entrance
-        entrance_h = 14.0      # 14m tall entrance
+        # --- Stone pavement around the building (overdraws grass) ---
+        set_material_stone()
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('stone'))
+        pave = 80.0
+        scale_stone = pave / 10.0
+        glBegin(GL_QUADS)
+        glNormal3f(0, 1, 0)
+        glTexCoord2f(0, 0);                        glVertex3f(-pave, y + 0.01, -pave)
+        glTexCoord2f(0, scale_stone);              glVertex3f(-pave, y + 0.01,  pave)
+        glTexCoord2f(scale_stone, scale_stone);    glVertex3f( pave, y + 0.01,  pave)
+        glTexCoord2f(scale_stone, 0);              glVertex3f( pave, y + 0.01, -pave)
+        glEnd()
 
-        # West wall left section
-        self.meshes.append(create_box(
-            'west_wall_left', -hw, 0, -hl, -entrance_half_w, h, -hl + t,
-            texture_name='stone', tex_scale=8.0,
-        ))
-        # West wall right section
-        self.meshes.append(create_box(
-            'west_wall_right', entrance_half_w, 0, -hl, hw, h, -hl + t,
-            texture_name='stone', tex_scale=8.0,
-        ))
-        # West wall above entrance
-        self.meshes.append(create_box(
-            'west_wall_top', -entrance_half_w, entrance_h, -hl,
-            entrance_half_w, h, -hl + t,
-            texture_name='stone', tex_scale=8.0,
-        ))
+        glDisable(GL_TEXTURE_2D)
+        glEndList()
+        self.ids.append((lid, 'ground'))
 
-        # Upper walls / clerestory (above main wall, below drum)
-        upper_h = DRUM_BASE + DRUM_HEIGHT
-        upper_t = t * 0.7
-        self.meshes.append(create_box(
-            'upper_north', hw - upper_t, h, -hl * 0.5,
-            hw, upper_h, hl * 0.5,
-            texture_name='stone', tex_scale=6.0,
-        ))
-        self.meshes.append(create_box(
-            'upper_south', -hw, h, -hl * 0.5,
-            -hw + upper_t, upper_h, hl * 0.5,
-            texture_name='stone', tex_scale=6.0,
-        ))
-
-    # ============================================================
-    # Buttresses
-    # ============================================================
-
-    def _build_buttresses(self):
+    def _build_trees(self):
         """
-        External flying buttresses on north and south walls.
-        These support the weight of the dome and walls.
+        Place fractal L-system trees in the surrounding landscape.
+        Trees are drawn as coloured GL_LINES segments generated by
+        fractals.generate_tree(); deeper branches are lighter green.
         """
-        hw = BUILDING_WIDTH / 2
-        h = WALL_HEIGHT
+        from fractals import generate_tree
 
-        # North buttresses (4 evenly spaced)
-        for i in range(4):
-            z = -25 + i * 16
-            self.meshes.append(create_box(
-                f'buttress_n_{i}', hw, 0, z - 2, hw + 5, h * 0.8, z + 2,
-                texture_name='stone', tex_scale=4.0,
-            ))
-            # Sloped top
-            self.meshes.append(create_box(
-                f'buttress_n_top_{i}', hw, h * 0.7, z - 1.5,
-                hw + 3, h, z + 1.5,
-                texture_name='stone', tex_scale=4.0,
-            ))
+        lid = glGenLists(1)
+        glNewList(lid, GL_COMPILE)
+        glDisable(GL_TEXTURE_2D)
+        glDisable(GL_LIGHTING)   # line segments look better unlit
 
-        # South buttresses (mirror)
-        for i in range(4):
-            z = -25 + i * 16
-            self.meshes.append(create_box(
-                f'buttress_s_{i}', -hw - 5, 0, z - 2, -hw, h * 0.8, z + 2,
-                texture_name='stone', tex_scale=4.0,
-            ))
-            self.meshes.append(create_box(
-                f'buttress_s_top_{i}', -hw - 3, h * 0.7, z - 1.5,
-                -hw, h, z + 1.5,
-                texture_name='stone', tex_scale=4.0,
-            ))
-
-    # ============================================================
-    # Drum (cylindrical base for the dome)
-    # ============================================================
-
-    def _build_drum(self):
-        """
-        Cylindrical drum that transitions from the square walls
-        to the circular dome base. Contains windows.
-        """
-        drum = create_cylinder(
-            'drum', 0, DRUM_BASE, 0,
-            DRUM_RADIUS, DRUM_HEIGHT,
-            segments=DOME_SEGMENTS,
-            texture_name='stone', tex_scale=6.0,
-        )
-        self.meshes.append(drum)
-
-        # Window simulation: lighter colored bands on the drum
-        # (Real windows would require more complex geometry)
-        window_drum = create_cylinder(
-            'drum_windows', 0, DRUM_BASE + 1, 0,
-            DRUM_RADIUS + 0.1, DRUM_HEIGHT - 2,
-            segments=DOME_SEGMENTS,
-            texture_name='marble_white', tex_scale=3.0,
-        )
-        self.meshes.append(window_drum)
-
-    # ============================================================
-    # Main Dome
-    # ============================================================
-
-    def _build_main_dome(self):
-        """
-        The iconic hemisphere dome — heart of the Hagia Sophia.
-        Rendered with gold mosaic texture on the interior.
-        """
-        dome = create_dome(
-            'main_dome',
-            0, DOME_BASE_HEIGHT, 0,
-            DOME_RADIUS,
-            segments=DOME_SEGMENTS,
-            texture_name='gold_mosaic',
-        )
-        self.meshes.append(dome)
-
-    # ============================================================
-    # Semi-Domes
-    # ============================================================
-
-    def _build_semi_domes(self):
-        """
-        Two large half-domes on the east and west sides.
-        They extend the vaulted space and buttress the main dome.
-        """
-        # East semi-dome (extends toward +Z, opens toward center)
-        east_sd = create_semi_dome(
-            'semi_dome_east',
-            0, DRUM_BASE, SEMI_DOME_OFFSET,
-            SEMI_DOME_RADIUS,
-            angle_deg=90,  # extends in +Z direction
-            segments=DOME_SEGMENTS,
-            texture_name='gold_mosaic',
-        )
-        self.meshes.append(east_sd)
-
-        # West semi-dome (extends toward -Z)
-        west_sd = create_semi_dome(
-            'semi_dome_west',
-            0, DRUM_BASE, -SEMI_DOME_OFFSET,
-            SEMI_DOME_RADIUS,
-            angle_deg=270,
-            segments=DOME_SEGMENTS,
-            texture_name='gold_mosaic',
-        )
-        self.meshes.append(west_sd)
-
-        # Smaller quarter-domes at corners of semi-domes
-        quarter_r = 7.0
-        quarter_positions = [
-            ('quarter_ne', 15, DRUM_BASE - 4, SEMI_DOME_OFFSET + 8, 45),
-            ('quarter_se', -15, DRUM_BASE - 4, SEMI_DOME_OFFSET + 8, 135),
-            ('quarter_nw', 15, DRUM_BASE - 4, -SEMI_DOME_OFFSET - 8, 315),
-            ('quarter_sw', -15, DRUM_BASE - 4, -SEMI_DOME_OFFSET - 8, 225),
-        ]
-        for name, x, y, z, angle in quarter_positions:
-            # The top curved shell
-            qd = create_semi_dome(
-                name, x, y, z, quarter_r,
-                angle_deg=angle, segments=24,
-                texture_name='gold_mosaic',
-            )
-            self.meshes.append(qd)
-            
-            # The cylindrical wall supporting the quarter dome, down to the ground
-            qd_base = create_cylinder(
-                f'{name}_base', x, 0, z, quarter_r, y,
-                segments=24, texture_name='stone', tex_scale=4.0
-            )
-            self.meshes.append(qd_base)
-
-    # ============================================================
-    # Minarets
-    # ============================================================
-
-    def _build_minarets(self):
-        """
-        Four tall minarets at the building corners.
-        Each consists of a tall cylinder shaft, conical cap,
-        and decorative balcony rings.
-        """
-        for i, (mx, my, mz) in enumerate(MINARET_POSITIONS):
-            # Main shaft
-            shaft = create_cylinder(
-                f'minaret_shaft_{i}', mx, my, mz,
-                MINARET_RADIUS, MINARET_HEIGHT,
-                segments=24,
-                texture_name='dark_stone', tex_scale=4.0,
-            )
-            self.meshes.append(shaft)
-
-            # Conical cap
-            cap = create_cone(
-                f'minaret_cap_{i}', mx, my + MINARET_HEIGHT, mz,
-                MINARET_RADIUS * 1.2, MINARET_CAP_HEIGHT,
-                segments=24,
-                texture_name='dark_stone',
-            )
-            self.meshes.append(cap)
-
-            # Balcony rings (wider cylinders at certain heights)
-            for bh in [MINARET_HEIGHT * 0.4, MINARET_HEIGHT * 0.65,
-                       MINARET_HEIGHT * 0.85]:
-                balcony = create_cylinder(
-                    f'minaret_balcony_{i}_{int(bh)}',
-                    mx, my + bh, mz,
-                    MINARET_RADIUS * 1.8, 1.5,
-                    segments=16,
-                    texture_name='stone', tex_scale=2.0,
-                )
-                self.meshes.append(balcony)
-
-            # Base (wider at the bottom)
-            base = create_cylinder(
-                f'minaret_base_{i}', mx, my, mz,
-                MINARET_RADIUS * 2.0, 5.0,
-                segments=20,
-                texture_name='stone', tex_scale=3.0,
-            )
-            self.meshes.append(base)
-
-    # ============================================================
-    # Internal Columns
-    # ============================================================
-
-    def _build_columns(self):
-        """
-        Two rows of columns supporting the gallery level.
-        Columns are smooth cylinders with marble texture.
-        """
-        for side in [-1, 1]:  # North and South rows
-            for i in range(NUM_COLUMNS_PER_SIDE):
-                z = -20 + i * COLUMN_SPACING
-                x = side * COLUMN_X_OFFSET
-
-                # Column shaft
-                col = create_cylinder(
-                    f'column_{side}_{i}', x, 0, z,
-                    COLUMN_RADIUS, COLUMN_HEIGHT,
-                    segments=20,
-                    texture_name='marble_white', tex_scale=3.0,
-                )
-                self.meshes.append(col)
-
-                # Column capital (wider top)
-                cap = create_cylinder(
-                    f'column_cap_{side}_{i}', x, COLUMN_HEIGHT, z,
-                    COLUMN_RADIUS * 1.6, 1.0,
-                    segments=16,
-                    texture_name='marble_white', tex_scale=2.0,
-                )
-                self.meshes.append(cap)
-
-                # Column base (wider bottom)
-                base = create_cylinder(
-                    f'column_base_{side}_{i}', x, 0, z,
-                    COLUMN_RADIUS * 1.5, 0.8,
-                    segments=16,
-                    texture_name='marble_white', tex_scale=2.0,
-                )
-                self.meshes.append(base)
-
-    # ============================================================
-    # Arches (using Bezier Curves)
-    # ============================================================
-
-    def _build_arches(self):
-        """
-        Pointed arches between columns — created using Bezier curves.
-        These demonstrate the 'Curves' topic from the course.
-        """
-        arch_top = COLUMN_HEIGHT + 2.0
-
-        for side in [-1, 1]:
-            x = side * COLUMN_X_OFFSET
-            for i in range(NUM_COLUMNS_PER_SIDE - 1):
-                z_start = -20 + i * COLUMN_SPACING
-                z_end = z_start + COLUMN_SPACING
-
-                # Arch profile in the XY plane, extruded in Z
-                # Start point (on top of left column)
-                start = (x, COLUMN_HEIGHT, z_start)
-                # Apex (halfway between columns, higher up)
-                apex = (x, arch_top, (z_start + z_end) / 2)
-                # End point (on top of right column)
-                end = (x, COLUMN_HEIGHT, z_end)
-
-                arch_pts = bezier_arch_points(start, apex, end, num_points=16)
-                arch_mesh = generate_arch_mesh_from_points(
-                    f'arch_{side}_{i}', arch_pts,
-                    depth=0.8, width=1.0,
-                    texture_name='stone',
-                )
-                self.meshes.append(arch_mesh)
-
-        # Main entrance arch
-        hl = BUILDING_LENGTH / 2
-        entrance_arch_pts = bezier_arch_points(
-            (-6, 0, -hl + WALL_THICKNESS),
-            (0, 14, -hl + WALL_THICKNESS),
-            (6, 0, -hl + WALL_THICKNESS),
-            num_points=24,
-        )
-        entrance_arch = generate_arch_mesh_from_points(
-            'entrance_arch', entrance_arch_pts,
-            depth=WALL_THICKNESS, width=1.2,
-            texture_name='marble_white',
-        )
-        self.meshes.append(entrance_arch)
-
-    # ============================================================
-    # Entrance / Narthex
-    # ============================================================
-
-    def _build_entrance(self):
-        """
-        Western entrance vestibule (narthex).
-        A smaller rectangular structure in front of the main entrance.
-        """
-        hl = BUILDING_LENGTH / 2
-        narthex_depth = 8.0
-        narthex_h = 12.0
-
-        # Narthex side walls
-        self.meshes.append(create_box(
-            'narthex_north', 6, 0, -hl - narthex_depth, 8, narthex_h, -hl,
-            texture_name='stone', tex_scale=4.0,
-        ))
-        self.meshes.append(create_box(
-            'narthex_south', -8, 0, -hl - narthex_depth, -6, narthex_h, -hl,
-            texture_name='stone', tex_scale=4.0,
-        ))
-        # Narthex roof
-        self.meshes.append(create_box(
-            'narthex_roof', -8, narthex_h, -hl - narthex_depth,
-            8, narthex_h + 1, -hl,
-            texture_name='stone', tex_scale=4.0,
-        ))
-        # Narthex floor
-        narthex_floor = create_quad(
-            'narthex_floor',
-            [(-8, 0.01, -hl - narthex_depth), (8, 0.01, -hl - narthex_depth),
-             (8, 0.01, -hl), (-8, 0.01, -hl)],
-            (0, 1, 0),
-            texture_name='marble_floor', tex_scale=4.0,
-        )
-        self.meshes.append(narthex_floor)
-
-    # ============================================================
-    # Interior Details
-    # ============================================================
-
-    def _build_interior_details(self):
-        """
-        Simplified interior decorative elements:
-        - Mihrab niche (apse on the east wall)
-        - Chandelier mount point (geometry for animation)
-        - Gallery railings
-        """
-        # Mihrab niche — a small semi-dome on the east interior wall
-        hw = BUILDING_WIDTH / 2
-        hl = BUILDING_LENGTH / 2
-        mihrab = create_semi_dome(
-            'mihrab', 0, 2, hl - WALL_THICKNESS - 1,
-            3.0, angle_deg=90, segments=16,
-            texture_name='gold_mosaic',
-        )
-        self.meshes.append(mihrab)
-
-        # Mihrab frame
-        self.meshes.append(create_box(
-            'mihrab_frame_left', -3.5, 0, hl - WALL_THICKNESS - 0.5,
-            -3.0, 8, hl - WALL_THICKNESS + 0.5,
-            texture_name='marble_white', tex_scale=2.0,
-        ))
-        self.meshes.append(create_box(
-            'mihrab_frame_right', 3.0, 0, hl - WALL_THICKNESS - 0.5,
-            3.5, 8, hl - WALL_THICKNESS + 0.5,
-            texture_name='marble_white', tex_scale=2.0,
-        ))
-
-        # Gallery floor (elevated platform on north and south sides)
-        gallery_h = 10.0
-        gallery_depth = 8.0
-        for side_name, x_start, x_end in [
-            ('gallery_north', hw - WALL_THICKNESS - gallery_depth,
-             hw - WALL_THICKNESS),
-            ('gallery_south', -hw + WALL_THICKNESS,
-             -hw + WALL_THICKNESS + gallery_depth),
-        ]:
-            gallery_floor = create_quad(
-                side_name,
-                [(x_start, gallery_h, -hl + WALL_THICKNESS),
-                 (x_end, gallery_h, -hl + WALL_THICKNESS),
-                 (x_end, gallery_h, hl - WALL_THICKNESS),
-                 (x_start, gallery_h, hl - WALL_THICKNESS)],
-                (0, 1, 0),
-                texture_name='marble_white', tex_scale=6.0,
-            )
-            self.meshes.append(gallery_floor)
-
-        # Chandelier base cylinder (will be animated in animation.py)
-        chandelier_base = create_cylinder(
-            'chandelier_mount', 0, DOME_BASE_HEIGHT - 2, 0,
-            0.3, 2.0, segments=8,
-            texture_name='gold_mosaic', tex_scale=1.0,
-        )
-        self.meshes.append(chandelier_base)
-
-    # ============================================================
-    # Courtyard
-    # ============================================================
-
-    def _build_courtyard(self):
-        """
-        Courtyard area in front of the entrance (west side).
-        Includes a central fountain and pathways.
-        """
-        hl = BUILDING_LENGTH / 2
-
-        # Stone pathway to entrance
-        path = create_quad(
-            'entrance_path',
-            [(-4, 0.02, -hl - 8), (4, 0.02, -hl - 8),
-             (4, 0.02, -hl - 40), (-4, 0.02, -hl - 40)],
-            (0, 1, 0),
-            texture_name='stone', tex_scale=4.0,
-        )
-        self.meshes.append(path)
-
-        # Fountain base (octagonal pool)
-        fountain_y = 0.3
-        fountain_r = 3.0
-        fountain_cx, fountain_cz = 0, -hl - 25
-
-        # Fountain rim (cylinder)
-        rim = create_cylinder(
-            'fountain_rim', fountain_cx, 0, fountain_cz,
-            fountain_r, fountain_y,
-            segments=16, texture_name='marble_white', tex_scale=2.0,
-        )
-        self.meshes.append(rim)
-
-        # Fountain center pedestal
-        pedestal = create_cylinder(
-            'fountain_pedestal', fountain_cx, 0, fountain_cz,
-            0.5, 2.0, segments=12,
-            texture_name='marble_white', tex_scale=1.0,
-        )
-        self.meshes.append(pedestal)
-
-        # Fountain bowl
-        bowl = create_cone(
-            'fountain_bowl', fountain_cx, 2.0, fountain_cz,
-            1.5, 0.8, segments=12,
-            texture_name='marble_white',
-        )
-        self.meshes.append(bowl)
-
-        # Low courtyard walls
-        for x_offset in [-20, 20]:
-            self.meshes.append(create_box(
-                f'courtyard_wall_{x_offset}',
-                x_offset - 0.5, 0, -hl - 10,
-                x_offset + 0.5, 2, -hl - 40,
-                texture_name='stone', tex_scale=3.0,
-            ))
-
-    # ============================================================
-    # Roof Slabs
-    # ============================================================
-
-    def _build_roof(self):
-        """
-        Add flat roof slabs covering the N/S aisles and the flanks
-        of the east and west apses.
-
-        Coordinate key:
-          hw = inner face of N or S wall  (~33.5)
-          hl = inner face of E or W wall  (~38.5)
-          dr = drum radius + buffer        (~17)  — centre hole left open
-          WALL_HEIGHT  = 24  (aisle/nave roof level)
-          DRUM_BASE    = 30  (apse shoulder roof level)
-        """
-        hw   = BUILDING_WIDTH  / 2 - WALL_THICKNESS  # 33.5
-        hl   = BUILDING_LENGTH / 2 - WALL_THICKNESS  # 38.5
-        dr   = DRUM_RADIUS + 1                        # 17  — keep drum open
-        y_lo = WALL_HEIGHT                            # 24
-        y_hi = DRUM_BASE                              # 30
-        sd_r = SEMI_DOME_RADIUS                       # 13
-        sd_z = SEMI_DOME_OFFSET                       # 22
-
-        # ── North aisle roof (full length of building) ──────────
-        # Covers the strip between the drum and the north outer wall
-        self.meshes.append(create_quad(
-            'roof_north_aisle',
-            [(dr, y_lo, -hl), (hw, y_lo, -hl),
-             (hw, y_lo,  hl), (dr, y_lo,  hl)],
-            (0, 1, 0), texture_name='stone', tex_scale=10.0,
-        ))
-
-        # ── South aisle roof ─────────────────────────────────────
-        self.meshes.append(create_quad(
-            'roof_south_aisle',
-            [(-hw, y_lo, -hl), (-dr, y_lo, -hl),
-             (-dr, y_lo,  hl), (-hw, y_lo,  hl)],
-            (0, 1, 0), texture_name='stone', tex_scale=10.0,
-        ))
-
-        # ── East-apse shoulder roofs (N and S flanks of east apse)
-        # Sits at DRUM_BASE (30) above the connecting walls added below
-        self.meshes.append(create_quad(
-            'roof_east_n',
-            [(sd_r, y_hi, sd_z), (hw, y_hi, sd_z),
-             (hw,   y_hi, hl),   (sd_r, y_hi, hl)],
-            (0, 1, 0), texture_name='stone', tex_scale=6.0,
-        ))
-        self.meshes.append(create_quad(
-            'roof_east_s',
-            [(-hw, y_hi, sd_z), (-sd_r, y_hi, sd_z),
-             (-sd_r, y_hi, hl), (-hw,   y_hi, hl)],
-            (0, 1, 0), texture_name='stone', tex_scale=6.0,
-        ))
-
-        # ── West-apse shoulder roofs ─────────────────────────────
-        self.meshes.append(create_quad(
-            'roof_west_n',
-            [(sd_r, y_hi, -hl), (hw,   y_hi, -hl),
-             (hw,   y_hi, -sd_z), (sd_r, y_hi, -sd_z)],
-            (0, 1, 0), texture_name='stone', tex_scale=6.0,
-        ))
-        self.meshes.append(create_quad(
-            'roof_west_s',
-            [(-hw, y_hi, -hl),   (-sd_r, y_hi, -hl),
-             (-sd_r, y_hi, -sd_z), (-hw, y_hi, -sd_z)],
-            (0, 1, 0), texture_name='stone', tex_scale=6.0,
-        ))
-
-    # ============================================================
-    # Semi-Dome Connecting Walls
-    # ============================================================
-
-    def _build_semi_dome_connections(self):
-        """
-        Fill the gaps that make the semi-domes look disconnected.
-
-        The semi-domes float at y=DRUM_BASE (30). Below them, on
-        the north and south sides, there is empty air.  These
-        walls fill that space so the apses look like integral
-        parts of the building rather than hovering bubbles.
-
-        For the EAST apse (semi-dome centre at z=+22, r=13):
-          - The apse shell spans z = [22, 35] (back half)
-          - NE wall: box covering x=[+13, hw], z=[22, hl], y=[0, 30]
-          - SE wall: box covering x=[-hw, -13], z=[22, hl], y=[0, 30]
-
-        For the WEST apse (mirror in z):
-          - NW wall:  x=[+13, hw], z=[-hl, -22]
-          - SW wall:  x=[-hw, -13], z=[-hl, -22]
-
-        Central N/S piers (supports between the two apses):
-          - Fill x=[dr, hw], z=[-22, +22] at height [0, 30]
-            (the massive flanking piers of a real Hagia Sophia)
-        """
-        hw   = BUILDING_WIDTH  / 2 - WALL_THICKNESS  # 33.5
-        hl   = BUILDING_LENGTH / 2 - WALL_THICKNESS  # 38.5
-        dr   = DRUM_RADIUS                            # 16
-        sd_r = SEMI_DOME_RADIUS                       # 13
-        sd_z = SEMI_DOME_OFFSET                       # 22
-        h    = DRUM_BASE                              # 30
-
-        # ── East apse ─────────────────────────────────────────────
-        # North flank wall (beside apse shell on the north side)
-        self.meshes.append(create_box(
-            'east_apse_n', sd_r, 0, sd_z, hw, h, hl,
-            texture_name='stone', tex_scale=6.0,
-        ))
-        # South flank wall
-        self.meshes.append(create_box(
-            'east_apse_s', -hw, 0, sd_z, -sd_r, h, hl,
-            texture_name='stone', tex_scale=6.0,
-        ))
-
-        # ── West apse ─────────────────────────────────────────────
-        self.meshes.append(create_box(
-            'west_apse_n', sd_r, 0, -hl, hw, h, -sd_z,
-            texture_name='stone', tex_scale=6.0,
-        ))
-        self.meshes.append(create_box(
-            'west_apse_s', -hw, 0, -hl, -sd_r, h, -sd_z,
-            texture_name='stone', tex_scale=6.0,
-        ))
-
-        # ── Central flanking piers (N and S of main dome) ─────────
-        # These fill the gap between the drum and the N/S outer walls
-        # for the entire central Z span (between the two apses)
-        self.meshes.append(create_box(
-            'pier_north', dr, 0, -sd_z, hw, h, sd_z,
-            texture_name='stone', tex_scale=8.0,
-        ))
-        self.meshes.append(create_box(
-            'pier_south', -hw, 0, -sd_z, -dr, h, sd_z,
-            texture_name='stone', tex_scale=8.0,
-        ))
-
-    # ============================================================
-    # Fractal Trees (L-System)
-    # ============================================================
-
-    def _build_fractal_trees(self):
-        """
-        Generate fractal trees around the building exterior
-        using L-system recursive branching.
-
-        Trees are stored as line segments rather than meshes,
-        because they are rendered with GL_LINES in the renderer.
-        """
         tree_positions = [
-            (50, 0, -40),
-            (-50, 0, -40),
-            (50, 0, 0),
-            (-50, 0, 0),
-            (50, 0, 40),
-            (-50, 0, 40),
-            (25, 0, -60),
-            (-25, 0, -60),
+            (-90, 0, -80),  ( 90, 0, -80),
+            (-90, 0,  80),  ( 90, 0,  80),
+            (-110, 0,  0),  ( 110, 0,  0),
+            (-70, 0, -110), ( 70, 0, -110),
+            (-60, 0,  100), ( 60, 0,  100),
+            (-130, 0, -40), ( 130, 0, -40),
         ]
 
         for pos in tree_positions:
-            tree_segs = generate_tree(pos, height=10.0, iterations=3)
-            self.trees.append(tree_segs)
+            segments = generate_tree(pos, height=12.0, iterations=3)
+            glBegin(GL_LINES)
+            for (x0, y0, z0), (x1, y1, z1), depth in segments:
+                t = min(1.0, depth / 5.0)
+                # Trunk: dark brown; canopy tips: bright green
+                glColor3f(0.28 - t * 0.08, 0.48 + t * 0.20, 0.08 + t * 0.04)
+                glVertex3f(x0, y0, z0)
+                glVertex3f(x1, y1, z1)
+            glEnd()
 
-    # ============================================================
-    # Fractal Patterns (Sierpinski + Koch)
-    # ============================================================
+        glEnable(GL_LIGHTING)
+        glEnable(GL_TEXTURE_2D)
+        glColor3f(1, 1, 1)   # reset colour
+        glEndList()
+        self.ids.append((lid, 'trees'))
 
-    def _build_fractal_patterns(self):
+    def _build_courtyard(self):
         """
-        Generate decorative fractal patterns:
-        - Sierpinski triangles on the courtyard ground
-        - Koch snowflake pattern near the entrance
-
-        These demonstrate the 'Fractals' topic from the course.
+        Rectangular atrium (şadırvan courtyard) in front of the western entrance.
+        Paved with stone texture; a central octagonal fountain.
         """
-        hl = BUILDING_LENGTH / 2
+        lid = glGenLists(1)
+        glNewList(lid, GL_COMPILE)
+        glEnable(GL_TEXTURE_2D)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_white'))
+        set_material_marble_white()
 
-        # Sierpinski triangle on the ground near the entrance
-        sierpinski = sierpinski_triangle(
-            center=(0, 0.03, -hl - 30),
-            size=8.0,
-            iterations=4,
-        )
-        self.fractal_data['sierpinski'] = sierpinski
+        cz   = COURTYARD_Z_OFFSET
+        hw   = COURTYARD_WIDTH / 2.0
+        hl   = COURTYARD_LENGTH / 2.0
+        y    = FLOOR_Y + 0.05
+        tsc  = 5.0
 
-        # Koch snowflake pattern near the fountain
-        koch = koch_snowflake_points(
-            center=(0, 0.04, -hl - 25),
-            size=5.0,
-            iterations=3,
+        # Paved floor
+        glBegin(GL_QUADS)
+        glNormal3f(0, 1, 0)
+        glTexCoord2f(0, 0);             glVertex3f(-hw, y, cz - hl)
+        glTexCoord2f(hl / tsc, 0);      glVertex3f( hw, y, cz - hl)
+        glTexCoord2f(hl / tsc, hw / tsc); glVertex3f(hw, y, cz + hl)
+        glTexCoord2f(0, hw / tsc);      glVertex3f(-hw, y, cz + hl)
+        glEnd()
+
+        # Low perimeter wall (3 units high)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('stone'))
+        set_material_stone()
+        wt = 0.8   # wall thickness
+        wh = 3.0
+        # North wall
+        gl_draw_box(-hw, y, cz + hl - wt, hw, y + wh, cz + hl, tex_scale=4.0)
+        # South wall
+        gl_draw_box(-hw, y, cz - hl,      hw, y + wh, cz - hl + wt, tex_scale=4.0)
+        # West wall (with gap in middle for entrance)
+        gap = 4.0
+        gl_draw_box(-hw, y, cz - hl + wt, -hw + wt, y + wh, cz + hl - wt, tex_scale=4.0)
+        gl_draw_box( hw - wt, y, cz - hl + wt,  hw, y + wh, cz + hl - wt, tex_scale=4.0)
+
+        # Central şadırvan (octagonal fountain basin)
+        self._draw_fountain(0.0, y, cz)
+
+        glDisable(GL_TEXTURE_2D)
+        glEndList()
+        self.ids.append((lid, 'courtyard'))
+
+    def _draw_fountain(self, cx, cy, cz):
+        """Octagonal marble fountain basin with 8 thin columns and a dome."""
+        r_basin = 4.0
+        h_basin = 0.8
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_white'))
+        set_material_marble_white()
+
+        # Basin walls (octagonal)
+        gl_draw_octagonal_column(cx, cy, cz, r_basin + 0.3, r_basin + 0.3, h_basin, segs=8)
+        # Basin floor
+        gl_draw_disk(cx, cy + 0.05, cz, r_basin, 8)
+
+        # 8 thin columns
+        for i in range(8):
+            theta = 2 * math.pi * i / 8
+            px = cx + r_basin * 0.65 * math.cos(theta)
+            pz = cz + r_basin * 0.65 * math.sin(theta)
+            gl_draw_cylinder(px, cy + h_basin, pz, 0.12, 0.12, 2.5, SEG_LOW)
+
+        # Small dome on top
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_white'))
+        gl_draw_dome(cx, cy + h_basin + 2.5, cz, 1.8, 8, 16, y_scale=0.8)
+
+    # ------------------------------------------------------------------
+    # Exterior walls
+    # ------------------------------------------------------------------
+
+    def _build_exterior_walls(self):
+        """
+        Main rectangular nave block walls with Byzantine brick texture.
+        North wall (+X), South wall (−X), East wall (+Z), West wall (−Z).
+        Includes tympanum walls (above cornice to ~40 m) with arched windows.
+        """
+        lid = glGenLists(1)
+        glNewList(lid, GL_COMPILE)
+        glEnable(GL_TEXTURE_2D)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('brick'))
+        set_material_stone()
+
+        hw = NAVE_WIDTH / 2.0    # ±37.5 in X
+        hl = NAVE_LENGTH / 2.0   # ±37.5 in Z
+        wt = WALL_THICKNESS
+        wh = WALL_HEIGHT         # 25
+
+        # ---- North wall (outer face at x = +hw) ----
+        gl_draw_box(hw - wt, 0,  -hl,  hw,      wh, hl, tex_scale=8.0)
+
+        # ---- South wall (outer face at x = −hw) ----
+        gl_draw_box(-hw,     0,  -hl, -hw + wt, wh, hl, tex_scale=8.0)
+
+        # ---- East wall (outer face at z = +hl) ----
+        gl_draw_box(-hw + wt, 0,  hl - wt,  hw - wt, wh, hl,  tex_scale=8.0)
+
+        # ---- West wall (outer face at z = −hl) ----
+        gl_draw_box(-hw + wt, 0, -hl, hw - wt, wh, -hl + wt, tex_scale=8.0)
+
+        # ---- North tympanum wall (above cornice to drum base) ----
+        # Semicircular top; approximate as rectangle + the real dome handles
+        tympanum_h = DRUM_BASE - wh   # 47 - 25 = 22
+        gl_draw_box(hw - wt, wh, -hl, hw,      wh + tympanum_h, hl, tex_scale=6.0)
+
+        # ---- South tympanum wall ----
+        gl_draw_box(-hw,     wh, -hl, -hw + wt, wh + tympanum_h, hl, tex_scale=6.0)
+
+        # Arched windows in tympanum (N and S, two rows of 7)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('stone'))
+        self._draw_tympanum_windows(hw, wh, hl, side='N')
+        self._draw_tympanum_windows(-hw, wh, hl, side='S')
+
+        glDisable(GL_TEXTURE_2D)
+        glEndList()
+        self.ids.append((lid, 'exterior_walls'))
+
+    def _draw_tympanum_windows(self, wall_x, wall_base_y, hl, side='N'):
+        """
+        Draw two rows of 7 arched windows painted on the OUTER face of the
+        tympanum wall.  The dark quads are placed 0.05 units in front of
+        (outside) the wall face to avoid z-fighting.
+        """
+        num = 7
+        win_w = 2.5
+        win_h = 6.0
+        spacing = (hl * 2 - win_w * num) / (num + 1)
+
+        # sign = +1 for North wall (outer face at +X), -1 for South wall
+        sign = 1 if side == 'N' else -1
+        # Offset to place the quad just OUTSIDE the wall face
+        face_x = wall_x + sign * 0.06
+
+        for row in range(2):
+            y_base = wall_base_y + 2.0 + row * (win_h + 2.0)
+            for i in range(num):
+                z = -hl + spacing + (win_w + spacing) * i + win_w / 2
+
+                # Dark window pane (drawn on the outer surface)
+                glDisable(GL_TEXTURE_2D)
+                glBegin(GL_QUADS)
+                glNormal3f(sign, 0, 0)
+                glColor3f(0.08, 0.06, 0.04)
+                glVertex3f(face_x, y_base,          z - win_w / 2)
+                glVertex3f(face_x, y_base,          z + win_w / 2)
+                glVertex3f(face_x, y_base + win_h,  z + win_w / 2)
+                glVertex3f(face_x, y_base + win_h,  z - win_w / 2)
+                glEnd()
+
+                # Thin warm-glow rectangle inside the window (simulates lit interior)
+                glow_x = wall_x + sign * 0.04
+                hw2 = win_w * 0.30
+                glBegin(GL_QUADS)
+                glNormal3f(sign, 0, 0)
+                glColor3f(0.80, 0.68, 0.40)
+                glVertex3f(glow_x, y_base + win_h * 0.08,  z - hw2)
+                glVertex3f(glow_x, y_base + win_h * 0.08,  z + hw2)
+                glVertex3f(glow_x, y_base + win_h * 0.88,  z + hw2)
+                glVertex3f(glow_x, y_base + win_h * 0.88,  z - hw2)
+                glEnd()
+
+                glColor3f(1, 1, 1)
+                glEnable(GL_TEXTURE_2D)
+                glBindTexture(GL_TEXTURE_2D, self.tm.get('brick'))
+
+    # ------------------------------------------------------------------
+    # Narthex (inner + outer vestibule)
+    # ------------------------------------------------------------------
+
+    def _build_narthex(self):
+        """
+        Two-storey narthex on the western façade:
+        - Inner narthex (esonarthex): 10 units deep
+        - Outer narthex (exonarthex): 5 units deep
+        Nine arched bays each, stone columns, arched openings.
+        """
+        lid = glGenLists(1)
+        glNewList(lid, GL_COMPILE)
+        glEnable(GL_TEXTURE_2D)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_white'))
+        set_material_marble_white()
+
+        hw   = NAVE_WIDTH / 2.0    # 37.5
+        hl   = NAVE_LENGTH / 2.0   # 37.5
+        wt   = WALL_THICKNESS
+
+        # Inner narthex box
+        iz0 = -hl - NARTHEX_DEPTH
+        iz1 = -hl
+        gl_draw_box(-hw, 0, iz0, hw, NARTHEX_H, iz1, tex_scale=6.0)
+
+        # Outer narthex box
+        oz0 = iz0 - EXONARTHEX_DEPTH
+        oz1 = iz0
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('stone'))
+        gl_draw_box(-hw, 0, oz0, hw, NARTHEX_H - 4, oz1, tex_scale=6.0)
+
+        # Stone steps leading to narthex entrance (5 steps, full width)
+        step_h = 0.3
+        step_d = 0.5
+        for step in range(5):
+            sy0 = FLOOR_Y - (5 - step) * step_h
+            sz0 = oz0 - step * step_d
+            gl_draw_box(-hw, sy0, sz0, hw, sy0 + step_h, sz0 + step_d, tex_scale=4.0)
+
+        # Narthex columns (8 per narthex bay, simplified to posts)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_green'))
+        set_material_marble_green()
+        num_cols = 8
+        for i in range(num_cols + 1):
+            z = -hw + (hw * 2) * i / num_cols
+            # Inner narthex columns
+            gl_draw_cylinder(z if abs(z) <= hw else hw * math.copysign(1, z),
+                             0, iz0 + wt * 0.5, 0.45, 0.45, NARTHEX_H, SEG_LOW)
+            # Outer narthex columns
+            gl_draw_cylinder(z if abs(z) <= hw else hw * math.copysign(1, z),
+                             0, oz0 + wt * 0.5, 0.40, 0.40, NARTHEX_H - 4, SEG_LOW)
+
+        # Imperial Gate (central arched doorway in inner narthex)
+        self._draw_imperial_gate(0.0, 0.0, iz1 - 0.1)
+
+        # ---- Main entrance door on the outer narthex face ----
+        self._draw_entrance_door(0.0, 0.0, oz0)
+
+        glDisable(GL_TEXTURE_2D)
+        glEndList()
+        self.ids.append((lid, 'narthex'))
+
+    def _draw_imperial_gate(self, cx, cy, cz):
+        """
+        Imperial Gate: wide arched doorway with gold mosaic lunette above.
+        """
+        door_w = 4.0
+        door_h = 8.0
+        arch_r = door_w / 2.0
+
+        # Door jambs
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_white'))
+        set_material_marble_white()
+        gl_draw_box(cx - door_w / 2 - 0.5, cy, cz - 0.3,
+                    cx - door_w / 2,       cy + door_h, cz + 0.3, tex_scale=2.0)
+        gl_draw_box(cx + door_w / 2,       cy, cz - 0.3,
+                    cx + door_w / 2 + 0.5, cy + door_h, cz + 0.3, tex_scale=2.0)
+
+        # Gold mosaic lunette above the arch
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('gold_mosaic'))
+        set_material_gold_mosaic()
+        # Semicircle approximated as a flat quad
+        lh = 2.0
+        gl_draw_quad(
+            (cx - door_w / 2, cy + door_h,     cz),
+            (cx + door_w / 2, cy + door_h,     cz),
+            (cx + door_w / 2, cy + door_h + lh, cz),
+            (cx - door_w / 2, cy + door_h + lh, cz),
+            0, 0, 1
         )
-        self.fractal_data['koch'] = koch
+
+    def _draw_entrance_door(self, cx, cy, cz):
+        """
+        Main entrance doorway on the outer narthex face.
+        A large wooden double-door with stone frame and arch.
+        """
+        door_w = 6.0
+        door_h = 10.0
+        frame_t = 0.6
+
+        # Stone door frame (left, right, top)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('stone'))
+        set_material_stone()
+        gl_draw_box(cx - door_w/2 - frame_t, cy, cz - 0.3,
+                    cx - door_w/2,            cy + door_h + frame_t, cz + 0.3,
+                    tex_scale=2.0)
+        gl_draw_box(cx + door_w/2,            cy, cz - 0.3,
+                    cx + door_w/2 + frame_t,  cy + door_h + frame_t, cz + 0.3,
+                    tex_scale=2.0)
+        gl_draw_box(cx - door_w/2 - frame_t, cy + door_h, cz - 0.3,
+                    cx + door_w/2 + frame_t, cy + door_h + frame_t, cz + 0.3,
+                    tex_scale=2.0)
+
+        # Wooden door panels (two panels, slightly recessed)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('wood'))
+        set_material_wood()
+        panel_gap = 0.2
+        for sign in (-1, 1):
+            px0 = cx + sign * panel_gap / 2
+            px1 = cx + sign * (door_w / 2 - 0.1)
+            x0 = min(px0, px1)
+            x1 = max(px0, px1)
+            gl_draw_box(x0, cy + 0.1, cz - 0.15,
+                        x1, cy + door_h - 0.1, cz + 0.15,
+                        tex_scale=3.0)
+
+        # Arch above the door
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('stone'))
+        set_material_stone()
+        arch_r = door_w / 2 + frame_t
+        arch_segs = 16
+        glBegin(GL_TRIANGLE_FAN)
+        glNormal3f(0, 0, -1)
+        glTexCoord2f(0.5, 0.5)
+        glVertex3f(cx, cy + door_h + arch_r * 0.5, cz - 0.01)
+        for i in range(arch_segs + 1):
+            a = math.pi * i / arch_segs
+            ax = cx + arch_r * math.cos(a)
+            ay = cy + door_h + arch_r * 0.5 * math.sin(a)
+            glTexCoord2f(0.5 + 0.5 * math.cos(a), 0.5 * math.sin(a))
+            glVertex3f(ax, ay, cz - 0.01)
+        glEnd()
+
+    # ------------------------------------------------------------------
+    # Roof dome — a large shallow dome that fully encloses the building
+    # ------------------------------------------------------------------
+
+    def _build_roof_ceiling(self):
+        """
+        Large shallow dome covering the entire nave footprint.
+        This seals the interior from the sky. The main decorative dome,
+        drum, semi-domes and pendentives sit above/within this shell.
+
+        Exterior: lead-grey surface visible from outside.
+        Interior: flat gold-mosaic ceiling visible from inside.
+        """
+        lid = glGenLists(1)
+        glNewList(lid, GL_COMPILE)
+        glEnable(GL_TEXTURE_2D)
+        glColor3f(1, 1, 1)
+
+        hw = NAVE_WIDTH  / 2.0   # 37.5
+        hl = NAVE_LENGTH / 2.0   # 37.5
+
+        # The roof dome springs from WALL_HEIGHT and covers the full
+        # building footprint. Its radius in XZ equals the building
+        # half-diagonal so it reaches all corners.
+        roof_r = math.sqrt(hw * hw + hl * hl)   # ~53
+        roof_y = WALL_HEIGHT
+        roof_yscale = (DRUM_BASE - WALL_HEIGHT) / roof_r  # ~0.41
+
+        # Exterior surface (outward normals, lead-grey material)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_white'))
+        glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT,  [0.22, 0.23, 0.24, 1.0])
+        glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE,  [0.50, 0.52, 0.55, 1.0])
+        glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, [0.15, 0.15, 0.17, 1.0])
+        glMaterialf (GL_FRONT_AND_BACK, GL_SHININESS, 8.0)
+        glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, [0.0, 0.0, 0.0, 1.0])
+
+        gl_draw_dome(0, roof_y, 0, roof_r, stacks=16, slices=32,
+                     inward=False, y_scale=roof_yscale)
+
+        # Interior ceiling (inward normals, gold mosaic)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('gold_mosaic'))
+        set_material_gold_mosaic()
+
+        gl_draw_dome(0, roof_y, 0, roof_r - 0.5, stacks=16, slices=32,
+                     inward=True, y_scale=roof_yscale)
+
+        glDisable(GL_TEXTURE_2D)
+        glEndList()
+        self.ids.append((lid, 'roof_ceiling'))
+
+    # ------------------------------------------------------------------
+    # Drum exterior (40-window cylinder)
+    # ------------------------------------------------------------------
+
+    def _build_drum_exterior(self):
+        """
+        Cylindrical drum (y = DRUM_BASE to DRUM_BASE+DRUM_HEIGHT).
+        40 evenly-spaced arched window openings (rendered as recessed dark quads).
+        Vertical marble ribs between each window.
+        """
+        lid = glGenLists(1)
+        glNewList(lid, GL_COMPILE)
+        glEnable(GL_TEXTURE_2D)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_white'))
+        set_material_marble_white()
+
+        r  = DRUM_RADIUS
+        yb = DRUM_BASE
+        yh = DRUM_HEIGHT
+        n  = DRUM_WINDOWS
+
+        win_w_ang = 0.035   # window angular half-width in radians
+        rib_w_ang = 0.025
+
+        # Outer drum cylinder (solid, full cylinder)
+        gl_draw_cylinder(0, yb, 0, r + 0.3, r + 0.3, yh, n * 2, tex_sx=8.0, tex_sy=2.0)
+
+        # Window openings: dark recessed rectangles
+        glDisable(GL_TEXTURE_2D)
+        for i in range(n):
+            theta = 2 * math.pi * i / n
+            # Window centre on the drum face
+            wx = (r + 0.1) * math.cos(theta)
+            wz = (r + 0.1) * math.sin(theta)
+            nx = math.cos(theta)
+            nz = math.sin(theta)
+
+            win_w = 2 * r * math.sin(win_w_ang)
+            win_h = yh * 0.70
+            win_y0 = yb + yh * 0.15
+
+            # Tangent direction
+            tx = -math.sin(theta)
+            tz = math.cos(theta)
+
+            # Dark window quad (slightly inside the drum)
+            ri = r - 0.05
+            glBegin(GL_QUADS)
+            glNormal3f(nx, 0, nz)
+            glColor3f(0.08, 0.06, 0.04)   # dark interior
+            hw2 = win_w / 2.0
+            glVertex3f(wx - tx * hw2, win_y0,           wz - tz * hw2)
+            glVertex3f(wx + tx * hw2, win_y0,           wz + tz * hw2)
+            glVertex3f(wx + tx * hw2, win_y0 + win_h,   wz + tz * hw2)
+            glVertex3f(wx - tx * hw2, win_y0 + win_h,   wz - tz * hw2)
+            glEnd()
+
+            # Warm window glow (slightly in front of dark quad)
+            glBegin(GL_QUADS)
+            glNormal3f(nx, 0, nz)
+            glColor3f(0.95, 0.85, 0.60)
+            hw3 = win_w * 0.35
+            glVertex3f(wx - tx * hw3, win_y0 + win_h * 0.05,  wz - tz * hw3)
+            glVertex3f(wx + tx * hw3, win_y0 + win_h * 0.05,  wz + tz * hw3)
+            glVertex3f(wx + tx * hw3, win_y0 + win_h * 0.88,  wz + tz * hw3)
+            glVertex3f(wx - tx * hw3, win_y0 + win_h * 0.88,  wz - tz * hw3)
+            glEnd()
+
+        glColor3f(1, 1, 1)
+        glEnable(GL_TEXTURE_2D)
+
+        # Ribs (vertical raised strips from drum base to dome)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_white'))
+        for i in range(n):
+            theta = 2 * math.pi * i / n + math.pi / n  # halfway between windows
+            rx = (r + 0.35) * math.cos(theta)
+            rz = (r + 0.35) * math.sin(theta)
+            # Rib as a thin rectangular strip
+            tx = -math.sin(theta) * 0.18
+            tz = math.cos(theta) * 0.18
+            nx = math.cos(theta)
+            nz_ = math.sin(theta)
+            glBegin(GL_QUADS)
+            glNormal3f(nx, 0, nz_)
+            glTexCoord2f(0, 0); glVertex3f(rx - tx, yb, rz - tz)
+            glTexCoord2f(1, 0); glVertex3f(rx + tx, yb, rz + tz)
+            glTexCoord2f(1, 2); glVertex3f(rx + tx, yb + yh, rz + tz)
+            glTexCoord2f(0, 2); glVertex3f(rx - tx, yb + yh, rz - tz)
+            glEnd()
+
+        glDisable(GL_TEXTURE_2D)
+        glEndList()
+        self.ids.append((lid, 'drum_exterior'))
+
+    # ------------------------------------------------------------------
+    # Dome exterior
+    # ------------------------------------------------------------------
+
+    def _build_dome_exterior(self):
+        """
+        Exterior dome shell: near-hemisphere (y_scale=0.9) on top of drum.
+        40 lead-grey ribs run from drum rim to lantern apex.
+        """
+        lid = glGenLists(1)
+        glNewList(lid, GL_COMPILE)
+        glEnable(GL_TEXTURE_2D)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_white'))
+
+        # Exterior dome surface: lead-grey colour
+        glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT,  [0.22, 0.23, 0.24, 1.0])
+        glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE,  [0.55, 0.57, 0.60, 1.0])
+        glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, [0.20, 0.20, 0.22, 1.0])
+        glMaterialf (GL_FRONT_AND_BACK, GL_SHININESS, 12.0)
+        glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, [0.0, 0.0, 0.0, 1.0])
+
+        r   = DOME_RADIUS
+        yb  = DOME_BASE_HEIGHT
+        ys  = 0.88   # slight flattening
+
+        gl_draw_dome(0, yb, 0, r, stacks=20, slices=DOME_SEGMENTS,
+                     inward=False, y_scale=ys)
+
+        # 40 exterior ribs on dome surface
+        for i in range(DOME_SEGMENTS):
+            theta = 2 * math.pi * i / DOME_SEGMENTS
+            rib_w = 0.18
+            tx    = -math.sin(theta) * rib_w
+            tz    =  math.cos(theta) * rib_w
+
+            glBegin(GL_TRIANGLE_STRIP)
+            for s in range(21):
+                phi = math.pi * 0.5 * s / 20
+                sp, cp = math.sin(phi), math.cos(phi)
+                rx = (r + 0.25) * sp * math.cos(theta)
+                ry = yb + r * cp * ys
+                rz_ = (r + 0.25) * sp * math.sin(theta)
+                glNormal3f(sp * math.cos(theta), cp, sp * math.sin(theta))
+                glTexCoord2f(0, s / 20)
+                glVertex3f(rx - tx * sp, ry, rz_ - tz * sp)
+                glTexCoord2f(1, s / 20)
+                glVertex3f(rx + tx * sp, ry, rz_ + tz * sp)
+            glEnd()
+
+        # Lantern (small cylinder on apex)
+        apex_y = yb + r * ys
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_white'))
+        gl_draw_cylinder(0, apex_y, 0, 1.2, 1.0, 2.5, SEG_OCT)
+        gl_draw_cone(0, apex_y + 2.5, 0, 0.6, 2.0, SEG_OCT)
+
+        glDisable(GL_TEXTURE_2D)
+        glEndList()
+        self.ids.append((lid, 'dome_exterior'))
+
+    # ------------------------------------------------------------------
+    # Dome interior (gold mosaic)
+    # ------------------------------------------------------------------
+
+    def _build_dome_interior(self):
+        """
+        Interior dome surface rendered with gold mosaic texture.
+        A dark inscription band rings the drum interior.
+        Window slots cast warm-coloured rectangles.
+        """
+        lid = glGenLists(1)
+        glNewList(lid, GL_COMPILE)
+
+        glEnable(GL_TEXTURE_2D)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('gold_mosaic'))
+        set_material_gold_mosaic()
+
+        r  = DOME_RADIUS - 0.4   # Interior radius (slightly smaller)
+        yb = DOME_BASE_HEIGHT
+        ys = 0.88
+
+        gl_draw_dome(0, yb, 0, r, stacks=20, slices=DOME_SEGMENTS,
+                     inward=True, y_scale=ys)
+
+        # Drum interior (gold mosaic surface)
+        gl_draw_cylinder(0, DRUM_BASE, 0, r, r, DRUM_HEIGHT,
+                         DOME_SEGMENTS, tex_sx=8.0, tex_sy=1.5)
+
+        # Inscription band at drum base (inner face)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('dome_band'))
+        band_h = 2.5
+        r_band = r + 0.05
+        # Texture is a horizontal strip mapped around the cylinder
+        glBegin(GL_TRIANGLE_STRIP)
+        n = DOME_SEGMENTS
+        for i in range(n + 1):
+            theta = 2 * math.pi * i / n
+            ct, st = math.cos(theta), math.sin(theta)
+            nx, nz = -ct, -st   # inward normals
+            glNormal3f(nx, 0, nz)
+            u = i / n * 4   # tile the band texture 4×
+            glTexCoord2f(u, 0); glVertex3f(r_band * ct, DRUM_BASE,          r_band * st)
+            glTexCoord2f(u, 1); glVertex3f(r_band * ct, DRUM_BASE + band_h, r_band * st)
+        glEnd()
+
+        # Window slots: warm-glow quads inside the drum windows
+        for i in range(DOME_SEGMENTS):
+            theta = 2 * math.pi * i / n
+            wx = (r - 0.1) * math.cos(theta)
+            wz = (r - 0.1) * math.sin(theta)
+            tx = -math.sin(theta)
+            tz =  math.cos(theta)
+            win_w = 1.2
+            win_h = DRUM_HEIGHT * 0.60
+            win_y0 = DRUM_BASE + DRUM_HEIGHT * 0.20
+
+            glDisable(GL_TEXTURE_2D)
+            glBegin(GL_QUADS)
+            glNormal3f(-math.cos(theta), 0, -math.sin(theta))
+            glColor3f(0.95, 0.88, 0.65)
+            hw2 = win_w / 2.0
+            glVertex3f(wx - tx * hw2, win_y0,          wz - tz * hw2)
+            glVertex3f(wx + tx * hw2, win_y0,          wz + tz * hw2)
+            glVertex3f(wx + tx * hw2, win_y0 + win_h,  wz + tz * hw2)
+            glVertex3f(wx - tx * hw2, win_y0 + win_h,  wz - tz * hw2)
+            glEnd()
+            glColor3f(1, 1, 1)
+            glEnable(GL_TEXTURE_2D)
+            glBindTexture(GL_TEXTURE_2D, self.tm.get('gold_mosaic'))
+
+        glDisable(GL_TEXTURE_2D)
+        glEndList()
+        self.ids.append((lid, 'dome_interior'))
+
+    # ------------------------------------------------------------------
+    # Semi-domes
+    # ------------------------------------------------------------------
+
+    def _build_semi_domes(self):
+        """
+        Two main semi-domes (East/West) and four small exedrae semi-domes.
+        Each has exterior (lead-grey) and interior (gold mosaic) surfaces.
+        """
+        lid = glGenLists(1)
+        glNewList(lid, GL_COMPILE)
+
+        main_configs = [
+            # (offset_z, angle_start, angle_end, label)
+            ( SEMI_DOME_OFFSET_Z, 0,   180, 'E'),   # East: dome faces -Z
+            (-SEMI_DOME_OFFSET_Z, 180, 360, 'W'),   # West: dome faces +Z
+        ]
+
+        for oz, ang_s, ang_e, label in main_configs:
+            r  = SEMI_DOME_RADIUS
+            yb = SEMI_DOME_BASE
+            ys = 0.90
+
+            # Exterior (lead-grey)
+            glEnable(GL_TEXTURE_2D)
+            glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_white'))
+            glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT,  [0.22, 0.23, 0.24, 1.0])
+            glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE,  [0.55, 0.57, 0.60, 1.0])
+            glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, [0.12, 0.12, 0.14, 1.0])
+            glMaterialf (GL_FRONT_AND_BACK, GL_SHININESS, 8.0)
+            glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, [0.0, 0.0, 0.0, 1.0])
+            gl_draw_semi_dome(0, yb, oz, r, 16, 20,
+                              angle_start_deg=ang_s, angle_end_deg=ang_e,
+                              inward=False, y_scale=ys)
+
+            # Interior (gold mosaic)
+            glBindTexture(GL_TEXTURE_2D, self.tm.get('gold_mosaic'))
+            set_material_gold_mosaic()
+            gl_draw_semi_dome(0, yb, oz, r - 0.4, 16, 20,
+                              angle_start_deg=ang_s, angle_end_deg=ang_e,
+                              inward=True, y_scale=ys)
+
+            # 5 arched windows in tympanum face
+            self._draw_semi_dome_windows(oz, yb, r, ang_s)
+
+        # ---- Small exedra semi-domes ----
+        # Four quarter-domes at X=±PIER_OFFSET, Z=±SEMI_DOME_OFFSET_Z,
+        # flanking the main semi-domes on their north and south sides.
+        small_configs = [
+            ( PIER_OFFSET,  SEMI_DOME_OFFSET_Z,  90, 180),   # NE exedra
+            (-PIER_OFFSET,  SEMI_DOME_OFFSET_Z, 270, 360),   # SE exedra
+            ( PIER_OFFSET, -SEMI_DOME_OFFSET_Z,   0,  90),   # NW exedra
+            (-PIER_OFFSET, -SEMI_DOME_OFFSET_Z, 180, 270),   # SW exedra
+        ]
+        for sx, sz, a0, a1 in small_configs:
+            r2  = SMALL_DOME_RADIUS
+            yb2 = SMALL_DOME_BASE
+            glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_white'))
+            glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT,  [0.22, 0.23, 0.24, 1.0])
+            glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE,  [0.55, 0.57, 0.60, 1.0])
+            glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, [0.12, 0.12, 0.14, 1.0])
+            glMaterialf (GL_FRONT_AND_BACK, GL_SHININESS, 8.0)
+            glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, [0.0, 0.0, 0.0, 1.0])
+            gl_draw_semi_dome(sx, yb2, sz, r2, 10, 12,
+                              angle_start_deg=a0, angle_end_deg=a1,
+                              inward=False, y_scale=0.9)
+            glBindTexture(GL_TEXTURE_2D, self.tm.get('gold_mosaic'))
+            set_material_gold_mosaic()
+            gl_draw_semi_dome(sx, yb2, sz, r2 - 0.3, 10, 12,
+                              angle_start_deg=a0, angle_end_deg=a1,
+                              inward=True, y_scale=0.9)
+
+        glDisable(GL_TEXTURE_2D)
+        glEndList()
+        self.ids.append((lid, 'semi_domes'))
+
+    def _draw_semi_dome_windows(self, center_z, base_y, dome_r, angle_start_deg):
+        """Draw 5 arched windows in the tympanum of a semi-dome."""
+        n = 5
+        # Tympanum is the flat vertical face of the semi-dome
+        # For east semi-dome (center_z > 0), face is at z = center_z - dome_r ... approximately
+        # We'll draw windows as dark quads on the tympanum face
+        # Tympanum face is the inner flat cut of the semi-dome
+        face_z  = center_z - math.copysign(dome_r * 0.95, center_z)
+        nz_sign = -math.copysign(1.0, center_z)
+
+        win_w = dome_r * 0.28
+        win_h = dome_r * 0.50
+        y_base = base_y + dome_r * 0.15
+
+        glDisable(GL_TEXTURE_2D)
+        for i in range(n):
+            t    = (i + 0.5) / n
+            angle = math.radians(angle_start_deg + 180 * t)
+            wx   = dome_r * 0.7 * math.cos(angle)
+
+            glBegin(GL_QUADS)
+            glNormal3f(0, 0, float(nz_sign))
+            glColor3f(0.10, 0.08, 0.06)
+            glVertex3f(wx - win_w / 2, y_base,          face_z)
+            glVertex3f(wx + win_w / 2, y_base,          face_z)
+            glVertex3f(wx + win_w / 2, y_base + win_h,  face_z)
+            glVertex3f(wx - win_w / 2, y_base + win_h,  face_z)
+            glEnd()
+        glColor3f(1, 1, 1)
+        glEnable(GL_TEXTURE_2D)
+
+    # ------------------------------------------------------------------
+    # Minarets
+    # ------------------------------------------------------------------
+
+    def _build_minarets(self):
+        """
+        Four Ottoman minarets, one at each corner.
+        Each has: octagonal base → tapered octagonal shaft → şerefe balconies
+        → cylindrical neck → conical spire.
+        NE/SE minarets have TWO balconies; NW/SW have ONE.
+        """
+        lid = glGenLists(1)
+        glNewList(lid, GL_COMPILE)
+        glEnable(GL_TEXTURE_2D)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_white'))
+        set_material_marble_white()
+
+        for idx, (mx, my, mz) in enumerate(MINARET_POSITIONS):
+            self._draw_single_minaret(mx, my, mz, MINARET_SEREFE[idx])
+
+        glDisable(GL_TEXTURE_2D)
+        glEndList()
+        self.ids.append((lid, 'minarets'))
+
+    def _draw_single_minaret(self, mx, my, mz, serefe_heights):
+        """
+        Draw one complete minaret at position (mx, my, mz).
+        A rectangular stone connection block fills the gap between the
+        minaret octagonal base and the nearest building wall corners,
+        so the minaret visually grows out of the masonry.
+        """
+        r_top = MINARET_SHAFT_R_TOP
+        r_bot = MINARET_SHAFT_R_BOT
+        segs  = SEG_OCT
+
+        hw = NAVE_WIDTH  / 2.0
+        hl = NAVE_LENGTH / 2.0
+
+        # ── Connection block: fills the gap between minaret and building wall ──
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('stone'))
+        set_material_stone()
+
+        br = MINARET_BASE_RADIUS
+        bh = MINARET_BASE_H
+        sign_x = 1.0 if mx > 0 else -1.0
+        sign_z = 1.0 if mz > 0 else -1.0
+        wall_x = sign_x * hw
+        wall_z = sign_z * hl
+
+        if sign_x > 0:
+            cx0, cx1 = wall_x, mx + br
+        else:
+            cx0, cx1 = mx - br, wall_x
+        gl_draw_box(cx0, my, mz - br, cx1, my + bh, mz + br, tex_scale=3.0)
+
+        if sign_z > 0:
+            cz0, cz1 = wall_z, mz + br
+        else:
+            cz0, cz1 = mz - br, wall_z
+        gl_draw_box(mx - br, my, cz0, mx + br, my + bh, cz1, tex_scale=3.0)
+
+        # ── Octagonal stone base ──
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_white'))
+        set_material_marble_white()
+
+        gl_draw_octagonal_column(mx, my, mz,
+                                  MINARET_BASE_RADIUS, MINARET_BASE_RADIUS,
+                                  MINARET_BASE_H, segs)
+        gl_draw_disk(mx, my + MINARET_BASE_H, mz, MINARET_BASE_RADIUS, segs)
+
+        # ── Shaft ends at the HIGHEST balcony ──
+        valid_heights = [h for h in serefe_heights if h is not None]
+        top_balcony_y = my + max(valid_heights) if valid_heights else my + 55.0
+        shaft_h = top_balcony_y - (my + MINARET_BASE_H)
+
+        gl_draw_octagonal_column(mx, my + MINARET_BASE_H, mz,
+                                  r_bot, r_top, shaft_h, segs)
+
+        # ── şerefe balconies ──
+        balcony_r = r_top + 1.2
+        balcony_t = 0.5
+
+        for h in serefe_heights:
+            if h is None:
+                continue
+            by = my + h
+            # Muqarnas corbel (8 stacked concentric rings)
+            for layer in range(8):
+                cr   = r_top + 0.2 + (balcony_r - r_top - 0.2) * (layer / 7.0)
+                cy_l = by - balcony_t * 1.5 + layer * balcony_t * 1.5 / 8
+                gl_draw_ring(mx, cy_l, mz, r_top + 0.05, cr, segs)
+            # Balcony floor and railing
+            gl_draw_ring(mx, by, mz, r_top, balcony_r, segs)
+            gl_draw_cylinder(mx, by, mz, balcony_r - 0.05, balcony_r - 0.05,
+                              0.5, segs)
+
+        # ── Neck starts at top balcony ──
+        neck_y = top_balcony_y
+        gl_draw_cylinder(mx, neck_y, mz, r_top, r_top, MINARET_NECK_H, segs)
+        gl_draw_disk(mx, neck_y, mz, r_top, segs, ny=-1.0)
+
+        # ── Conical spire ──
+        spire_y = neck_y + MINARET_NECK_H
+        gl_draw_cone(mx, spire_y, mz, r_top, MINARET_SPIRE_H, segs)
+
+        # Crescent on top (drawn as thin lines)
+        glDisable(GL_TEXTURE_2D)
+        apex_y = spire_y + MINARET_SPIRE_H + 0.2
+        glBegin(GL_LINES)
+        glNormal3f(0, 1, 0)
+        glColor3f(0.90, 0.80, 0.30)
+        # Crescent arc
+        cr_r = 0.5
+        for k in range(16):
+            a0 = math.pi * 0.3 + math.pi * 1.4 * k / 16
+            a1 = math.pi * 0.3 + math.pi * 1.4 * (k + 1) / 16
+            glVertex3f(mx + cr_r * math.cos(a0), apex_y + cr_r * math.sin(a0) + 0.5, mz)
+            glVertex3f(mx + cr_r * math.cos(a1), apex_y + cr_r * math.sin(a1) + 0.5, mz)
+        glEnd()
+        glColor3f(1, 1, 1)
+        glEnable(GL_TEXTURE_2D)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_white'))
+
+    # ------------------------------------------------------------------
+    # Buttresses
+    # ------------------------------------------------------------------
+
+    def _build_buttresses(self):
+        """
+        12 large flying buttresses on the N and S walls (6 each side).
+        Each buttress: 6 wide × 3 deep, rising from ground to cornice.
+        """
+        lid = glGenLists(1)
+        glNewList(lid, GL_COMPILE)
+        glEnable(GL_TEXTURE_2D)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('brick'))
+        set_material_stone()
+
+        hw   = NAVE_WIDTH / 2.0
+        hl   = NAVE_LENGTH / 2.0
+        wh   = WALL_HEIGHT
+        bw   = 6.0   # buttress width (Z)
+        bd   = 3.0   # buttress depth (X)
+        num  = 6
+
+        spacing = (hl * 2 - bw * num) / (num + 1)
+
+        for i in range(num):
+            z0 = -hl + spacing + (bw + spacing) * i
+            z1 = z0 + bw
+            # North buttresses
+            gl_draw_box(hw,       0, z0, hw + bd, wh, z1, tex_scale=4.0)
+            # South buttresses
+            gl_draw_box(-hw - bd, 0, z0, -hw,     wh, z1, tex_scale=4.0)
+
+        glDisable(GL_TEXTURE_2D)
+        glEndList()
+        self.ids.append((lid, 'buttresses'))
+
+    # ------------------------------------------------------------------
+    # Interior floor
+    # ------------------------------------------------------------------
+
+    def _build_interior_floor(self):
+        """
+        Marble nave floor with alternating Proconnesian/Thessalian slab panels.
+        The Omphalion disc is at the centre.
+        Prayer rug texture overlaid on the main nave area.
+        """
+        lid = glGenLists(1)
+        glNewList(lid, GL_COMPILE)
+        glEnable(GL_TEXTURE_2D)
+        glColor3f(1, 1, 1)
+
+        hw = NAVE_WIDTH  / 2.0
+        hl = NAVE_LENGTH / 2.0
+        y  = FLOOR_Y + 0.05
+
+        # Main nave marble floor
+        # Winding: (x0,z0),(x0,z1),(x1,z1),(x1,z0) → +Y normal faces up (correct)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_floor'))
+        set_material_marble_white()
+        scale = NAVE_LENGTH / 8.0
+        glBegin(GL_QUADS)
+        glNormal3f(0, 1, 0)
+        glTexCoord2f(0, 0);         glVertex3f(-hw, y, -hl)
+        glTexCoord2f(0, scale);     glVertex3f(-hw, y,  hl)
+        glTexCoord2f(scale, scale); glVertex3f( hw, y,  hl)
+        glTexCoord2f(scale, 0);     glVertex3f( hw, y, -hl)
+        glEnd()
+
+        # Extend floor into the narthex
+        nz0 = -hl - NARTHEX_DEPTH - EXONARTHEX_DEPTH
+        glBegin(GL_QUADS)
+        glNormal3f(0, 1, 0)
+        glTexCoord2f(0, 0);     glVertex3f(-hw, y, nz0)
+        glTexCoord2f(0, 2);     glVertex3f(-hw, y,  -hl)
+        glTexCoord2f(scale, 2); glVertex3f( hw, y,  -hl)
+        glTexCoord2f(scale, 0); glVertex3f( hw, y,  nz0)
+        glEnd()
+
+        # Prayer rug overlay (slightly above floor)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('prayer_rug'))
+        yr = y + 0.01
+        rw = NAVE_COL_X_OFFSET - 1.0
+        rl = hl * 1.85
+        glBegin(GL_QUADS)
+        glNormal3f(0, 1, 0)
+        glTexCoord2f(0, 0);   glVertex3f(-rw, yr, -rl / 2)
+        glTexCoord2f(0, 20);  glVertex3f(-rw, yr,  rl / 2)
+        glTexCoord2f(20, 20); glVertex3f( rw, yr,  rl / 2)
+        glTexCoord2f(20, 0);  glVertex3f( rw, yr, -rl / 2)
+        glEnd()
+
+        # Omphalion disc (marble inlaid medallion)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('omphalion'))
+        set_material_marble_white()
+        yo = y + 0.03
+        gl_draw_disk(0, yo, 0, OMPHALION_R, SEG_MED)
+
+        glDisable(GL_TEXTURE_2D)
+        glEndList()
+        self.ids.append((lid, 'interior_floor'))
+
+    # ------------------------------------------------------------------
+    # Main structural piers
+    # ------------------------------------------------------------------
+
+    def _build_piers(self):
+        """
+        Four massive square piers (8×8 units) clad in white marble.
+        They rise from the floor to pendentive level (~40 m).
+        Calligraphy roundels hang on their faces.
+        """
+        lid = glGenLists(1)
+        glNewList(lid, GL_COMPILE)
+        glEnable(GL_TEXTURE_2D)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_white'))
+        set_material_marble_white()
+
+        ps  = PIER_SIZE / 2.0   # half-size
+        ph  = PIER_H
+
+        pier_positions = [
+            ( PIER_OFFSET,  PIER_OFFSET),   # NE
+            (-PIER_OFFSET,  PIER_OFFSET),   # SE
+            ( PIER_OFFSET, -PIER_OFFSET),   # NW
+            (-PIER_OFFSET, -PIER_OFFSET),   # SW
+        ]
+
+        for px, pz in pier_positions:
+            gl_draw_box(px - ps, 0, pz - ps, px + ps, ph, pz + ps, tex_scale=5.0)
+
+        # Calligraphy roundels on pier faces (at 20 m height)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('calligraphy'))
+        set_material_gold_mosaic()
+        roundel_r = 5.0
+        roundel_y = 20.0
+
+        for i, (px, pz) in enumerate(pier_positions):
+            # East face (+Z)
+            gl_draw_quad(
+                (px - roundel_r, roundel_y - roundel_r, pz + ps + 0.05),
+                (px + roundel_r, roundel_y - roundel_r, pz + ps + 0.05),
+                (px + roundel_r, roundel_y + roundel_r, pz + ps + 0.05),
+                (px - roundel_r, roundel_y + roundel_r, pz + ps + 0.05),
+                0, 0, 1
+            )
+            # West face (−Z)
+            gl_draw_quad(
+                (px + roundel_r, roundel_y - roundel_r, pz - ps - 0.05),
+                (px - roundel_r, roundel_y - roundel_r, pz - ps - 0.05),
+                (px - roundel_r, roundel_y + roundel_r, pz - ps - 0.05),
+                (px + roundel_r, roundel_y + roundel_r, pz - ps - 0.05),
+                0, 0, -1
+            )
+
+        glDisable(GL_TEXTURE_2D)
+        glEndList()
+        self.ids.append((lid, 'piers'))
+
+    # ------------------------------------------------------------------
+    # Four great arches
+    # ------------------------------------------------------------------
+
+    def _build_great_arches(self):
+        """
+        The four great semicircular arches that transfer dome load to piers.
+        Each arch spans ~31 m between pier faces.
+        Gold mosaic on the intrados; marble on the extrados.
+        """
+        lid = glGenLists(1)
+        glNewList(lid, GL_COMPILE)
+        glEnable(GL_TEXTURE_2D)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('gold_mosaic'))
+        set_material_gold_mosaic()
+
+        # Arches spring from wall cornice and crown near the drum base
+        arch_r_out = DRUM_BASE - WALL_HEIGHT    # = 47 - 25 = 22.0
+        arch_r_in  = arch_r_out * 0.80          # inner soffit radius
+        arch_thick = WALL_THICKNESS             # depth of arch ring
+        spring_y   = WALL_HEIGHT                # arches spring from cornice
+
+        arch_configs = [
+            # (cx, cy,       cz,            thick)
+            (0,    spring_y,  PIER_OFFSET,  arch_thick),   # North arch
+            (0,    spring_y, -PIER_OFFSET,  arch_thick),   # South arch
+            ( PIER_OFFSET, spring_y, 0,     arch_thick),   # East arch
+            (-PIER_OFFSET, spring_y, 0,     arch_thick),   # West arch
+        ]
+
+        for cx, cy, cz, thick in arch_configs:
+            # N/S arches span in X → need 90° Y rotation
+            # E/W arches span in Z → no rotation needed (gl_draw_arch spans in X by default)
+            is_ns = abs(cz) > abs(cx)
+            glPushMatrix()
+            glTranslatef(cx, cy, cz)
+            if is_ns:
+                glRotatef(90, 0, 1, 0)   # N/S arches span in X
+            gl_draw_arch(0, 0, 0,
+                         inner_r=arch_r_in, outer_r=arch_r_out,
+                         thickness=thick,
+                         angle_start=0, angle_end=180,
+                         segs=20)
+            glPopMatrix()
+
+        glDisable(GL_TEXTURE_2D)
+        glEndList()
+        self.ids.append((lid, 'great_arches'))
+
+    # ------------------------------------------------------------------
+    # Interior nave columns
+    # ------------------------------------------------------------------
+
+    def _build_nave_columns(self):
+        """
+        Interior nave columns: 8 porphyry columns per side on ground floor,
+        8 green marble columns per side in the gallery.
+
+        The columns support the arcade arches between nave and aisles.
+        Each column: fluted cylinder, Attic base, impost capital.
+        """
+        lid = glGenLists(1)
+        glNewList(lid, GL_COMPILE)
+        glEnable(GL_TEXTURE_2D)
+
+        y_ground = FLOOR_Y + 0.1
+        xo = NAVE_COL_X_OFFSET   # ±15
+
+        # Ground-floor porphyry columns
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_porphyry'))
+        set_material_porphyry()
+
+        for zc in NAVE_COL_Z:
+            for sign in (+1, -1):
+                xc = sign * xo
+                self._draw_column(xc, y_ground, zc,
+                                  COLUMN_R_GROUND, COLUMN_H_GROUND,
+                                  porphyry=True)
+
+        # Arcade arches between columns (ground floor)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_white'))
+        set_material_marble_white()
+        self._draw_arcade_arches(xo, y_ground, COLUMN_H_GROUND, NAVE_COL_Z)
+        self._draw_arcade_arches(-xo, y_ground, COLUMN_H_GROUND, NAVE_COL_Z)
+
+        # Gallery-floor green marble columns
+        y_gallery = GALLERY_FLOOR_Y + 0.1
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_green'))
+        set_material_marble_green()
+
+        for zc in NAVE_COL_Z:
+            for sign in (+1, -1):
+                xc = sign * xo
+                self._draw_column(xc, y_gallery, zc,
+                                  COLUMN_R_GALLERY, COLUMN_H_GALLERY,
+                                  porphyry=False)
+
+        glDisable(GL_TEXTURE_2D)
+        glEndList()
+        self.ids.append((lid, 'nave_columns'))
+
+    def _draw_column(self, cx, cy, cz, r, h, porphyry=True):
+        """Draw one column: plinth + shaft + impost capital."""
+        # Plinth (square base)
+        ps = r * 1.8
+        gl_draw_box(cx - ps, cy, cz - ps, cx + ps, cy + 0.4, cz + ps, tex_scale=1.0)
+        cy += 0.4
+
+        # Attic base (two tori)
+        gl_draw_cylinder(cx, cy, cz, r * 1.3, r, 0.4, SEG_MED)
+        cy += 0.4
+
+        # Shaft (slightly tapered cylinder)
+        gl_draw_cylinder(cx, cy, cz, r, r * 0.92, h - 0.8, SEG_MED, tex_sx=3.0, tex_sy=2.0)
+        cy += h - 0.8
+
+        # Capital block (trapezoidal impost)
+        gl_draw_cylinder(cx, cy, cz, r * 0.95, r * 1.6, 0.9, SEG_MED)
+        cy += 0.9
+        gl_draw_box(cx - r * 1.7, cy, cz - r * 1.7,
+                    cx + r * 1.7, cy + 0.5, cz + r * 1.7, tex_scale=1.0)
+
+    def _draw_arcade_arches(self, xc, y_base, col_h, z_positions):
+        """Draw small semicircular arches connecting adjacent columns."""
+        cap_h = col_h + 0.4 + 0.9 + 0.5   # total column height
+        arch_y = y_base + cap_h - 0.5      # arch spring height
+
+        for i in range(len(z_positions) - 1):
+            z0 = z_positions[i]
+            z1 = z_positions[i + 1]
+            zmid = (z0 + z1) / 2.0
+            span = abs(z1 - z0)
+            r_arch = span / 2.0
+            thick = 1.5
+
+            glPushMatrix()
+            glTranslatef(xc, arch_y, zmid)
+            glRotatef(90, 0, 1, 0)   # arch rises in Y, spans in Z
+            gl_draw_arch(0, 0, 0,
+                         inner_r=r_arch * 0.7, outer_r=r_arch,
+                         thickness=thick,
+                         angle_start=0, angle_end=180,
+                         segs=10)
+            glPopMatrix()
+
+    # ------------------------------------------------------------------
+    # Gallery (upper level)
+    # ------------------------------------------------------------------
+
+    def _build_gallery(self):
+        """
+        Upper gallery runs along N, S, and W sides at GALLERY_FLOOR_Y height.
+        Marble floor, low balustrade parapet visible to nave below.
+        """
+        lid = glGenLists(1)
+        glNewList(lid, GL_COMPILE)
+        glEnable(GL_TEXTURE_2D)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_white'))
+        set_material_marble_white()
+
+        gy  = GALLERY_FLOOR_Y
+        gh  = 0.15    # gallery floor thickness
+        gw  = 10.0    # gallery width (in X from outer wall)
+        hw  = NAVE_WIDTH  / 2.0
+        hl  = NAVE_LENGTH / 2.0
+
+        # Gallery floor slabs (N, S, W sides)
+        # North gallery
+        gl_draw_box(hw - gw, gy - gh, -hl, hw, gy, hl, tex_scale=6.0)
+        # South gallery
+        gl_draw_box(-hw, gy - gh, -hl, -hw + gw, gy, hl, tex_scale=6.0)
+        # West gallery
+        gl_draw_box(-hw + gw, gy - gh, -hl, hw - gw, gy, -hl + gw, tex_scale=6.0)
+
+        # Parapet (marble balustrade, 1 unit high)
+        pb = 1.0
+        pr = hw - gw + 0.1    # inner edge of gallery
+        # N parapet (facing nave, inner face)
+        gl_draw_box(hw - gw - 0.1, gy, -hl, hw - gw, gy + pb, hl, tex_scale=4.0)
+        # S parapet
+        gl_draw_box(-hw + gw, gy, -hl, -hw + gw + 0.1, gy + pb, hl, tex_scale=4.0)
+        # W parapet
+        gl_draw_box(-hw + gw + 0.1, gy, -hl + gw - 0.1, hw - gw - 0.1, gy + pb, -hl + gw, tex_scale=4.0)
+
+        glDisable(GL_TEXTURE_2D)
+        glEndList()
+        self.ids.append((lid, 'gallery'))
+
+    # ------------------------------------------------------------------
+    # Pendentives (spherical triangles in corners)
+    # ------------------------------------------------------------------
+
+    def _build_pendentives(self):
+        """
+        Four spherical-triangle pendentives, each a portion of a sphere
+        centred at the top of one corner pier (Y = PIER_H).
+        The sphere radius equals the distance from the pier-top to the
+        drum circle edge at DRUM_BASE height.
+        """
+        lid = glGenLists(1)
+        glNewList(lid, GL_COMPILE)
+        glEnable(GL_TEXTURE_2D)
+        glBindTexture(GL_TEXTURE_2D, self.tm.get('mosaic_seraph'))
+        set_material_gold_mosaic()
+
+        # Sphere centre: top of each corner pier
+        sphere_cy = PIER_H
+
+        # Sphere radius: distance from pier-top to drum circle edge
+        r_horiz = PIER_OFFSET - DRUM_RADIUS   # horizontal gap to drum
+        r_vert  = DRUM_BASE - PIER_H          # vertical gap to drum base
+        r_pend  = math.sqrt(r_horiz ** 2 + r_vert ** 2) * 1.05
+
+        corners = [
+            ( PIER_OFFSET,  PIER_OFFSET),   # NE
+            (-PIER_OFFSET,  PIER_OFFSET),   # SE
+            ( PIER_OFFSET, -PIER_OFFSET),   # NW
+            (-PIER_OFFSET, -PIER_OFFSET),   # SW
+        ]
+        quadrants = [(0, 90), (270, 360), (90, 180), (180, 270)]
+
+        stacks = 14
+        slices = 14
+
+        for (px, pz), (az0, az1) in zip(corners, quadrants):
+            cx, cz = px, pz
+            cy = sphere_cy
+
+            # phi range: from drum-base level down to wall-cornice level
+            phi_min = math.asin(max(-1.0, min(1.0, (DRUM_BASE - cy) / r_pend)))
+            phi_max = math.asin(max(-1.0, min(1.0, (WALL_HEIGHT - cy) / r_pend)))
+            if phi_min >= phi_max:
+                continue
+
+            a0r = math.radians(az0)
+            a1r = math.radians(az1)
+
+            glBegin(GL_TRIANGLE_STRIP)
+            for i in range(stacks + 1):
+                phi = phi_min + (phi_max - phi_min) * i / stacks
+                sp, cp = math.sin(phi), math.cos(phi)
+                for j in range(slices + 1):
+                    theta = a0r + (a1r - a0r) * j / slices
+                    ct, st = math.cos(theta), math.sin(theta)
+
+                    x = cx + r_pend * cp * ct
+                    y = cy + r_pend * sp
+                    z = cz + r_pend * cp * st
+                    glNormal3f(-cp * ct, -sp, -cp * st)   # inward normal
+                    glTexCoord2f(j / slices, i / stacks)
+                    glVertex3f(x, y, z)
+
+                    phi2 = phi_min + (phi_max - phi_min) * (i + 1) / stacks
+                    sp2, cp2 = math.sin(phi2), math.cos(phi2)
+                    x2 = cx + r_pend * cp2 * ct
+                    y2 = cy + r_pend * sp2
+                    z2 = cz + r_pend * cp2 * st
+                    glNormal3f(-cp2 * ct, -sp2, -cp2 * st)
+                    glTexCoord2f(j / slices, (i + 1) / stacks)
+                    glVertex3f(x2, y2, z2)
+            glEnd()
+
+        glDisable(GL_TEXTURE_2D)
+        glEndList()
+        self.ids.append((lid, 'pendentives'))
