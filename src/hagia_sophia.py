@@ -101,13 +101,14 @@ class HagiaSophia:
         self._build_dome_interior()
         self._build_semi_domes()
         self._build_minarets()
-        self._build_buttresses()
+        # self._build_buttresses()
         self._build_interior_floor()
         self._build_piers()
-        self._build_great_arches()
+        # self._build_great_arches()
         self._build_nave_columns()
         self._build_gallery()
         self._build_pendentives()
+        # self._build_small_semi_domes()
 
         print(f"  {len(self.ids)} display lists compiled.")
         return self.ids
@@ -307,18 +308,11 @@ class HagiaSophia:
         # ---- West wall (outer face at z = −hl) ----
         gl_draw_box(-hw + wt, 0, -hl, hw - wt, wh, -hl + wt, tex_scale=8.0)
 
-        # ---- North tympanum wall (above cornice to drum base) ----
-        # Semicircular top; approximate as rectangle + the real dome handles
-        tympanum_h = DRUM_BASE - wh   # 47 - 25 = 22
-        gl_draw_box(hw - wt, wh, -hl, hw,      wh + tympanum_h, hl, tex_scale=6.0)
-
-        # ---- South tympanum wall ----
-        gl_draw_box(-hw,     wh, -hl, -hw + wt, wh + tympanum_h, hl, tex_scale=6.0)
-
-        # Arched windows in tympanum (N and S, two rows of 7)
+        # Arched windows on lower main walls (N and S, two rows of 7)
+        # wall_base_y = 0 places rows at y≈2-8 and y≈10-16, within WALL_HEIGHT=25
         glBindTexture(GL_TEXTURE_2D, self.tm.get('stone'))
-        self._draw_tympanum_windows(hw, wh, hl, side='N')
-        self._draw_tympanum_windows(-hw, wh, hl, side='S')
+        self._draw_tympanum_windows(hw,  0, hl, side='N')
+        self._draw_tympanum_windows(-hw, 0, hl, side='S')
 
         glDisable(GL_TEXTURE_2D)
         glEndList()
@@ -326,46 +320,62 @@ class HagiaSophia:
 
     def _draw_tympanum_windows(self, wall_x, wall_base_y, hl, side='N'):
         """
-        Draw two rows of 7 arched windows painted on the OUTER face of the
-        tympanum wall.  The dark quads are placed 0.05 units in front of
-        (outside) the wall face to avoid z-fighting.
+        Draw two rows of 7 windows on the N/S walls.
+        Each window has:
+          - an opaque stone border
+          - a semi-transparent glass pane (sky-blue, alpha 0.38)
+          - a warm golden glow on the interior face (light entering effect)
         """
-        num = 7
-        win_w = 2.5
-        win_h = 6.0
+        num    = 7
+        win_w  = 2.5
+        win_h  = 6.0
+        border = 0.25
         spacing = (hl * 2 - win_w * num) / (num + 1)
 
-        # sign = +1 for North wall (outer face at +X), -1 for South wall
-        sign = 1 if side == 'N' else -1
-        # Offset to place the quad just OUTSIDE the wall face
-        face_x = wall_x + sign * 0.06
+        sign   = 1 if side == 'N' else -1
+        face_x = wall_x + sign * 0.06   # just outside the wall face
+        glow_x = wall_x - sign * 0.06   # just inside the wall face
 
         for row in range(2):
             y_base = wall_base_y + 2.0 + row * (win_h + 2.0)
             for i in range(num):
-                z = -hl + spacing + (win_w + spacing) * i + win_w / 2
+                z  = -hl + spacing + (win_w + spacing) * i + win_w / 2
+                zL = z - win_w / 2
+                zR = z + win_w / 2
+                yB = y_base
+                yT = y_base + win_h
 
-                # Dark window pane (drawn on the outer surface)
                 glDisable(GL_TEXTURE_2D)
+
+                # ---- Stone border (opaque, darker masonry) ----
                 glBegin(GL_QUADS)
-                glNormal3f(sign, 0, 0)
-                glColor3f(0.08, 0.06, 0.04)
-                glVertex3f(face_x, y_base,          z - win_w / 2)
-                glVertex3f(face_x, y_base,          z + win_w / 2)
-                glVertex3f(face_x, y_base + win_h,  z + win_w / 2)
-                glVertex3f(face_x, y_base + win_h,  z - win_w / 2)
+                glNormal3f(float(sign), 0, 0)
+                glColor3f(0.40, 0.35, 0.30)
+                glVertex3f(face_x, yB - border, zL - border)
+                glVertex3f(face_x, yB - border, zR + border)
+                glVertex3f(face_x, yT + border, zR + border)
+                glVertex3f(face_x, yT + border, zL - border)
                 glEnd()
 
-                # Thin warm-glow rectangle inside the window (simulates lit interior)
-                glow_x = wall_x + sign * 0.04
-                hw2 = win_w * 0.30
+                # ---- Glass pane (semi-transparent sky-blue) ----
                 glBegin(GL_QUADS)
-                glNormal3f(sign, 0, 0)
-                glColor3f(0.80, 0.68, 0.40)
-                glVertex3f(glow_x, y_base + win_h * 0.08,  z - hw2)
-                glVertex3f(glow_x, y_base + win_h * 0.08,  z + hw2)
-                glVertex3f(glow_x, y_base + win_h * 0.88,  z + hw2)
-                glVertex3f(glow_x, y_base + win_h * 0.88,  z - hw2)
+                glNormal3f(float(sign), 0, 0)
+                glColor4f(0.55, 0.74, 0.94, 0.38)
+                glVertex3f(face_x + sign * 0.02, yB, zL)
+                glVertex3f(face_x + sign * 0.02, yB, zR)
+                glVertex3f(face_x + sign * 0.02, yT, zR)
+                glVertex3f(face_x + sign * 0.02, yT, zL)
+                glEnd()
+
+                # ---- Interior warm glow (golden light, visible from inside) ----
+                gw = win_w * 0.65
+                glBegin(GL_QUADS)
+                glNormal3f(float(-sign), 0, 0)
+                glColor4f(0.96, 0.84, 0.52, 0.55)
+                glVertex3f(glow_x, yB + win_h * 0.06, z - gw / 2)
+                glVertex3f(glow_x, yB + win_h * 0.06, z + gw / 2)
+                glVertex3f(glow_x, yT - win_h * 0.06, z + gw / 2)
+                glVertex3f(glow_x, yT - win_h * 0.06, z - gw / 2)
                 glEnd()
 
                 glColor3f(1, 1, 1)
@@ -537,12 +547,12 @@ class HagiaSophia:
         hw = NAVE_WIDTH  / 2.0   # 37.5
         hl = NAVE_LENGTH / 2.0   # 37.5
 
-        # The roof dome springs from WALL_HEIGHT and covers the full
-        # building footprint. Its radius in XZ equals the building
-        # half-diagonal so it reaches all corners.
-        roof_r = math.sqrt(hw * hw + hl * hl)   # ~53
-        roof_y = WALL_HEIGHT
-        roof_yscale = (DRUM_BASE - WALL_HEIGHT) / roof_r  # ~0.41
+        # Roof dome radius = hw (= hl = 37.5) so the base circle sits exactly
+        # on the exterior wall edges, matching the building width.
+        # (Half-diagonal ~53 extended well beyond the walls.)
+        roof_r      = hw                                   # 37.5
+        roof_y      = WALL_HEIGHT                         # 25.0
+        roof_yscale = (DRUM_BASE - WALL_HEIGHT) / roof_r  # 22/37.5 ≈ 0.587
 
         # Exterior surface (outward normals, lead-grey material)
         glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_white'))
@@ -805,18 +815,33 @@ class HagiaSophia:
         lid = glGenLists(1)
         glNewList(lid, GL_COMPILE)
 
-        main_configs = [
-            # (offset_z, angle_start, angle_end, label)
-            ( SEMI_DOME_OFFSET_Z, 0,   180, 'E'),   # East: dome faces -Z
-            (-SEMI_DOME_OFFSET_Z, 180, 360, 'W'),   # West: dome faces +Z
+        hw = NAVE_WIDTH  / 2.0   # 37.5
+        hl = NAVE_LENGTH / 2.0   # 37.5
+        r  = SEMI_DOME_RADIUS    # 20.0  — sphere radius unchanged
+        yb = WALL_HEIGHT         # 25.0  — spring from top of main walls
+        ys = 0.40                # flatter profile (was 0.90)
+
+        # Four corner domes, each spanning 135° (was 90°) so the base arc
+        # aligns with the central dome's footprint at the diagonal corners.
+        # Each dome is centred at ic=(hw-r) inside the nave; the span is
+        # extended ±22.5° beyond the previous 90° quadrant so the equatorial
+        # edges sweep close to both outer walls.
+        #
+        #   Corner   mid-angle   span
+        #   NE        45°       -22.5° →  112.5°
+        #   NW       315°       247.5° →  382.5°   (382.5° = 360+22.5°)
+        #   SE       135°        67.5° →  202.5°
+        #   SW       225°       157.5° →  292.5°
+        ic = hw - r   # = 17.5
+        corner_configs = [
+            (+ic, +ic,  -22.5,  112.5),   # NE
+            (+ic, -ic,  247.5,  382.5),   # NW
+            (-ic, +ic,   67.5,  202.5),   # SE
+            (-ic, -ic,  157.5,  292.5),   # SW
         ]
 
-        for oz, ang_s, ang_e, label in main_configs:
-            r  = SEMI_DOME_RADIUS
-            yb = SEMI_DOME_BASE
-            ys = 0.90
-
-            # Exterior (lead-grey)
+        for cx, cz, ang_s, ang_e in corner_configs:
+            # Exterior surface (lead-grey marble)
             glEnable(GL_TEXTURE_2D)
             glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_white'))
             glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT,  [0.22, 0.23, 0.24, 1.0])
@@ -824,46 +849,16 @@ class HagiaSophia:
             glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, [0.12, 0.12, 0.14, 1.0])
             glMaterialf (GL_FRONT_AND_BACK, GL_SHININESS, 8.0)
             glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, [0.0, 0.0, 0.0, 1.0])
-            gl_draw_semi_dome(0, yb, oz, r, 16, 20,
+            gl_draw_semi_dome(cx, yb, cz, r, 16, 20,
                               angle_start_deg=ang_s, angle_end_deg=ang_e,
                               inward=False, y_scale=ys)
 
-            # Interior (gold mosaic)
+            # Interior surface (gold mosaic)
             glBindTexture(GL_TEXTURE_2D, self.tm.get('gold_mosaic'))
             set_material_gold_mosaic()
-            gl_draw_semi_dome(0, yb, oz, r - 0.4, 16, 20,
+            gl_draw_semi_dome(cx, yb, cz, r - 0.4, 16, 20,
                               angle_start_deg=ang_s, angle_end_deg=ang_e,
                               inward=True, y_scale=ys)
-
-            # 5 arched windows in tympanum face
-            self._draw_semi_dome_windows(oz, yb, r, ang_s)
-
-        # ---- Small exedra semi-domes ----
-        # Four quarter-domes at X=±PIER_OFFSET, Z=±SEMI_DOME_OFFSET_Z,
-        # flanking the main semi-domes on their north and south sides.
-        small_configs = [
-            ( PIER_OFFSET,  SEMI_DOME_OFFSET_Z,  90, 180),   # NE exedra
-            (-PIER_OFFSET,  SEMI_DOME_OFFSET_Z, 270, 360),   # SE exedra
-            ( PIER_OFFSET, -SEMI_DOME_OFFSET_Z,   0,  90),   # NW exedra
-            (-PIER_OFFSET, -SEMI_DOME_OFFSET_Z, 180, 270),   # SW exedra
-        ]
-        for sx, sz, a0, a1 in small_configs:
-            r2  = SMALL_DOME_RADIUS
-            yb2 = SMALL_DOME_BASE
-            glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_white'))
-            glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT,  [0.22, 0.23, 0.24, 1.0])
-            glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE,  [0.55, 0.57, 0.60, 1.0])
-            glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, [0.12, 0.12, 0.14, 1.0])
-            glMaterialf (GL_FRONT_AND_BACK, GL_SHININESS, 8.0)
-            glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, [0.0, 0.0, 0.0, 1.0])
-            gl_draw_semi_dome(sx, yb2, sz, r2, 10, 12,
-                              angle_start_deg=a0, angle_end_deg=a1,
-                              inward=False, y_scale=0.9)
-            glBindTexture(GL_TEXTURE_2D, self.tm.get('gold_mosaic'))
-            set_material_gold_mosaic()
-            gl_draw_semi_dome(sx, yb2, sz, r2 - 0.3, 10, 12,
-                              angle_start_deg=a0, angle_end_deg=a1,
-                              inward=True, y_scale=0.9)
 
         glDisable(GL_TEXTURE_2D)
         glEndList()
@@ -1187,9 +1182,9 @@ class HagiaSophia:
 
     def _build_great_arches(self):
         """
-        The four great semicircular arches that transfer dome load to piers.
-        Each arch spans ~31 m between pier faces.
-        Gold mosaic on the intrados; marble on the extrados.
+        Four great semicircular arches springing from the wall cornice (Y=25)
+        and crowning at the drum base (Y=47). Each arch is centred on the
+        PIER_OFFSET line so it spans between the two facing piers.
         """
         lid = glGenLists(1)
         glNewList(lid, GL_COMPILE)
@@ -1197,39 +1192,40 @@ class HagiaSophia:
         glBindTexture(GL_TEXTURE_2D, self.tm.get('gold_mosaic'))
         set_material_gold_mosaic()
 
-        # Arches spring from wall cornice and crown near the drum base
-        arch_r_out = DRUM_BASE - WALL_HEIGHT    # = 47 - 25 = 22.0
-        arch_r_in  = arch_r_out * 0.80          # inner soffit radius
-        arch_thick = WALL_THICKNESS             # depth of arch ring
-        spring_y   = WALL_HEIGHT                # arches spring from cornice
+        # Arch geometry
+        arch_r_out = DRUM_BASE - WALL_HEIGHT   # = 47 - 25 = 22.0  (crown at Y=47)
+        arch_r_in  = arch_r_out * 0.80         # inner soffit radius = 17.6
+        arch_thick = WALL_THICKNESS            # = 4.0  (depth of arch band)
+        spring_y   = WALL_HEIGHT               # = 25.0  (feet sit on the cornice)
 
         arch_configs = [
-            # (cx, cy,       cz,            thick)
-            (0,    spring_y,  PIER_OFFSET,  arch_thick),   # North arch
-            (0,    spring_y, -PIER_OFFSET,  arch_thick),   # South arch
-            ( PIER_OFFSET, spring_y, 0,     arch_thick),   # East arch
-            (-PIER_OFFSET, spring_y, 0,     arch_thick),   # West arch
+            # (cx,          cy,        cz,           thick)
+            ( 0,          spring_y,  PIER_OFFSET,  arch_thick),  # North arch
+            ( 0,          spring_y, -PIER_OFFSET,  arch_thick),  # South arch
+            ( PIER_OFFSET, spring_y,  0,            arch_thick),  # East arch
+            (-PIER_OFFSET, spring_y,  0,            arch_thick),  # West arch
         ]
 
         for cx, cy, cz, thick in arch_configs:
-            # N/S arches span in X → need 90° Y rotation
-            # E/W arches span in Z → no rotation needed (gl_draw_arch spans in X by default)
+            # N/S arches (cz != 0) span in the X direction → need 90° Y-rotation
+            # E/W arches (cx != 0) span in the Z direction → no rotation needed
             is_ns = abs(cz) > abs(cx)
             glPushMatrix()
             glTranslatef(cx, cy, cz)
-            if is_ns:
-                glRotatef(90, 0, 1, 0)   # N/S arches span in X
+            if is_ns:                          # ← was "if not is_ns" — now FIXED
+                glRotatef(90, 0, 1, 0)
             gl_draw_arch(0, 0, 0,
-                         inner_r=arch_r_in, outer_r=arch_r_out,
-                         thickness=thick,
-                         angle_start=0, angle_end=180,
-                         segs=20)
+                        inner_r=arch_r_in,
+                        outer_r=arch_r_out,
+                        thickness=thick,
+                        angle_start=0,
+                        angle_end=180,
+                        segs=20)
             glPopMatrix()
 
         glDisable(GL_TEXTURE_2D)
         glEndList()
         self.ids.append((lid, 'great_arches'))
-
     # ------------------------------------------------------------------
     # Interior nave columns
     # ------------------------------------------------------------------

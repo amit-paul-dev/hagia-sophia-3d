@@ -369,6 +369,10 @@ def gl_draw_dome(cx, cy, cz, radius, stacks, slices, inward=False, y_scale=1.0):
     Draw a hemisphere dome shell.
     inward=True flips normals to face inward (for interior rendering).
     y_scale < 1.0 slightly flattens the dome.
+
+    Vertex order per strip:
+      exterior (inward=False): phi1 then phi0  → CCW from outside (correct front-face)
+      interior (inward=True):  phi0 then phi1  → CCW from inside  (correct front-face)
     """
     from OpenGL.GL import glBegin, glEnd, glVertex3f, glNormal3f, glTexCoord2f
     from OpenGL.GL import GL_TRIANGLE_STRIP
@@ -379,11 +383,15 @@ def gl_draw_dome(cx, cy, cz, radius, stacks, slices, inward=False, y_scale=1.0):
         phi0 = math.pi * 0.5 * i / stacks
         phi1 = math.pi * 0.5 * (i + 1) / stacks
 
+        # Exterior: emit equator-side vertex first so triangles wind CCW from outside.
+        # Interior: emit apex-side vertex first so triangles wind CCW from inside.
+        phi_pair = (phi0, phi1) if inward else (phi1, phi0)
+
         glBegin(GL_TRIANGLE_STRIP)
         for j in range(slices + 1):
             theta = 2.0 * math.pi * j / slices
 
-            for phi in (phi0, phi1):
+            for phi in phi_pair:
                 sp, cp = math.sin(phi), math.cos(phi)
                 st, ct = math.sin(theta), math.cos(theta)
 
@@ -422,11 +430,13 @@ def gl_draw_semi_dome(cx, cy, cz, radius, stacks, slices,
         phi0 = math.pi * 0.5 * i / stacks
         phi1 = math.pi * 0.5 * (i + 1) / stacks
 
+        phi_pair = (phi0, phi1) if inward else (phi1, phi0)
+
         glBegin(GL_TRIANGLE_STRIP)
         for j in range(slices + 1):
             theta = a0 + (a1 - a0) * j / slices
 
-            for phi in (phi0, phi1):
+            for phi in phi_pair:
                 sp, cp = math.sin(phi), math.cos(phi)
                 st, ct = math.sin(theta), math.cos(theta)
 

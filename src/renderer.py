@@ -59,10 +59,9 @@ class Renderer:
         """Set up core GL state, then attempt shader + FBO creation."""
         glEnable(GL_DEPTH_TEST)
         glDepthFunc(GL_LEQUAL)
-        # Face culling is disabled: the dome strips produce CW-wound triangles
-        # when viewed from directly above, so they would be incorrectly culled.
-        # All materials use GL_FRONT_AND_BACK so double-sided lighting is correct.
-        glDisable(GL_CULL_FACE)
+        glEnable(GL_CULL_FACE)
+        glCullFace(GL_BACK)
+        glFrontFace(GL_CCW)
 
         glEnable(GL_BLEND)
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
