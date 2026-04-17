@@ -65,6 +65,7 @@ CONTROLS_TEXT = [
     "H           Toggle this help",
     "F           Fullscreen",
     "G           Toggle fog",
+    "L           Interior lights on/off",
     "P           Pause animations",
     "ESC         Quit",
 ]
@@ -109,10 +110,13 @@ class HUD:
     # Main render entry point
     # ------------------------------------------------------------------
 
-    def render(self, fps, camera, animations):
+    def render(self, fps, camera, animations, lighting=None):
         """
         Draw all 2D HUD elements.
         Called after 3D rendering each frame.
+
+        lighting: optional Lighting instance; used to show the artificial
+                  light on/off indicator in the top-left corner.
         """
         dt = 1.0 / max(1.0, fps)
         self._update_info_card(animations, dt)
@@ -123,6 +127,10 @@ class HUD:
         mode_str = camera.mode.upper()
         self._draw_text(f"FPS: {fps:.0f}  [{mode_str}]",
                         8, 8, (255, 230, 100))
+
+        # Artificial light indicator (lamp icon + ON/OFF label)
+        if lighting is not None:
+            self._draw_light_indicator(lighting.artificial_lights_on)
 
         # Compass rose (top-right)
         cx = self.width  - COMPASS_X
@@ -283,6 +291,68 @@ class HUD:
             a = 2 * math.pi * i / 8
             glVertex2f(sun_x + 4 * math.cos(a), sun_y + 4 * math.sin(a))
         glEnd()
+
+    # ------------------------------------------------------------------
+    # Artificial light indicator
+    # ------------------------------------------------------------------
+
+    def _draw_light_indicator(self, lights_on):
+        """
+        Draw a small oil-lamp / bulb icon with ON / OFF label on the
+        second line of the top-left HUD area (below the FPS counter).
+
+          [●] Interior lights: ON       ← warm amber glow
+          [○] Interior lights: OFF      ← grey hollow circle
+        """
+        x, y = 8, 28          # pixel position (below FPS line)
+        r    = 6               # circle radius
+
+        glDisable(GL_TEXTURE_2D)
+
+        # Filled glow halo when ON
+        if lights_on:
+            glColor4f(1.0, 0.75, 0.20, 0.25)
+            glBegin(GL_TRIANGLE_FAN)
+            glVertex2f(x + r, y + r)
+            for i in range(17):
+                a = 2 * math.pi * i / 16
+                glVertex2f(x + r + (r + 4) * math.cos(a),
+                           y + r + (r + 4) * math.sin(a))
+            glEnd()
+
+        # Solid circle fill
+        if lights_on:
+            glColor4f(1.0, 0.80, 0.25, 0.95)   # warm amber
+        else:
+            glColor4f(0.35, 0.32, 0.28, 0.80)  # dim grey
+
+        glBegin(GL_TRIANGLE_FAN)
+        glVertex2f(x + r, y + r)
+        for i in range(17):
+            a = 2 * math.pi * i / 16
+            glVertex2f(x + r + r * math.cos(a),
+                       y + r + r * math.sin(a))
+        glEnd()
+
+        # Circle border
+        if lights_on:
+            glColor4f(1.0, 0.90, 0.50, 1.0)
+        else:
+            glColor4f(0.55, 0.50, 0.44, 0.90)
+        glLineWidth(1.5)
+        glBegin(GL_LINE_LOOP)
+        for i in range(16):
+            a = 2 * math.pi * i / 16
+            glVertex2f(x + r + r * math.cos(a),
+                       y + r + r * math.sin(a))
+        glEnd()
+        glLineWidth(1.5)
+
+        # Label text
+        label_col = (255, 210, 80) if lights_on else (140, 130, 115)
+        state_str = "ON" if lights_on else "OFF"
+        self._draw_text(f"Lights: {state_str}  [L]",
+                        x + r * 2 + 6, y + 2, label_col)
 
     # ------------------------------------------------------------------
     # Controls help

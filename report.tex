@@ -1,0 +1,725 @@
+\documentclass[12pt,a4paper]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{setspace}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{hyperref}
+\usepackage{titlesec}
+\usepackage{float}
+\usepackage{booktabs}
+\usepackage{listings}
+\usepackage{xcolor}
+
+\lstset{
+    basicstyle=\ttfamily\small,
+    keywordstyle=\color{blue},
+    commentstyle=\color{gray},
+    breaklines=true,
+    frame=single
+}
+
+\titleformat{\section}{\large\bfseries}{\thesection.}{0.5em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.5em}{}
+
+\title{\textbf{CSE 4208 - Computer Graphics Laboratory}\\[0.3em]Hagia Sophia 3D Walkthrough}
+\author{
+Khandoker Abid Hasan\\
+Roll: 2007107
+}
+\date{April 14, 2026}
+
+\begin{document}
+\onehalfspacing
+\begin{titlepage}
+    \centering
+    {\Large \textbf{CSE 4208 - Computer Graphics Laboratory}\par}
+    \vspace{0.4cm}
+    {\LARGE \textbf{Hagia Sophia 3D Walkthrough}\par}
+    \vspace{1.2cm}
+
+    \IfFileExists{kuet_monogram.png}{
+        \includegraphics[width=0.20\linewidth]{kuet_monogram.png}\par
+    }{
+        \IfFileExists{kuet_logo.png}{
+            \includegraphics[width=0.58\linewidth]{kuet_logo.png}\par
+        }{
+            \fbox{\parbox[c][1.6in][c]{1.6in}{\centering KUET\\Logo}}\par
+        }
+    }
+    \vspace{1.0cm}
+
+    {\large \textbf{Presented By}\par}
+    \vspace{0.25cm}
+    {\large Khandoker Abid Hasan\par}
+    {\large Roll: 2007107\par}
+    \vspace{0.9cm}
+
+    {\large \textbf{Presented To}\par}
+    \vspace{0.25cm}
+    {\large Dr. Sk. Md. Masudul Ahsan\par}
+    {\large Professor, Department of CSE\par}
+    \vspace{0.2cm}
+    {\large Md Tajmilur Rahman\par}
+    {\large Lecturer, Department of CSE\par}
+    \vfill
+
+    {\large Department of Computer Science and Engineering\par}
+    {\large Khulna University of Engineering \& Technology (KUET)\par}
+    \vspace{0.3cm}
+    {\large April 14, 2026\par}
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+% -----------------------------------------------------------------------
+\section{Project Proposal}
+This project presents a real-time, fully interactive 3D reconstruction of
+Hagia Sophia, Istanbul (537 CE), implemented in Python using the PyOpenGL
+fixed-function and GLSL compatibility pipeline.  The scene renders the
+complete exterior massing and interior prayer hall, complete with procedurally
+generated textures, a day/night lighting cycle, shadow mapping, first-person
+walkthrough and orbit-camera modes, L-system trees, and animated elements.
+
+\subsection{Dynamic Interactive Objects}
+\begin{itemize}
+    \item Three camera modes: \textbf{Walk} (first-person with wall collision),
+          \textbf{Fly} (free flight), and \textbf{Orbit} (360\textdegree{} arc ball).
+    \item Day/night cycle that continuously updates sun direction, sky colour,
+          ambient/diffuse light intensities, and procedural sky clear-colour.
+    \item \textbf{Artificial interior light toggle} (key \texttt{L}): switches all
+          seven interior lamp/chandelier light units (GL\_LIGHT1–7) on or off at
+          runtime, dramatically changing the interior atmosphere from warm
+          amber-lit prayer hall to a space lit only by natural sunlight or
+          moonlight.  A HUD indicator shows the current state.
+    \item Swinging chandelier driven by sinusoidal angular animation.
+    \item Particle system simulating candle smoke rising from interior lights.
+    \item Guided tour waypoint system that automatically orbits key viewpoints.
+\end{itemize}
+
+\subsection{Objects with Complex Shapes}
+\begin{itemize}
+    \item Central lead-grey dome (exterior + interior gold-mosaic surface),
+          40-window drum cylinder, and four corner quarter-domes.
+    \item Four Ottoman minarets each with octagonal base, tapered shaft,
+          one or two \c{s}erefe balconies with muqarnas rings, cylindrical
+          neck, and conical spire.
+    \item Mihrab niche with arched intrados, frame, and calligraphy panel.
+    \item Pendentive transitions filling the four pier corners using spherical
+          triangle strips.
+    \item Four great semicircular arches springing from pier level to drum base.
+    \item Nave columns (8 per side) with Attic bases, tapered shafts, and impost
+          capitals, connected by arcade arches on both ground and gallery levels.
+    \item L-system fractal trees placed around the building perimeter.
+\end{itemize}
+
+\subsection{Static Objects}
+\begin{itemize}
+    \item Exterior brick walls (North, South, East, West) with transparent
+          glazed windows on the main wall faces.
+    \item Two-storey narthex (esonarthex + exonarthex) with arched Imperial Gate
+          and main entrance door.
+    \item Interior marble floor with Proconnesian/Thessalian alternating panels,
+          Omphalion disc, and prayer-rug overlay.
+    \item Upper gallery floor slabs and marble parapet balustrade running along
+          the North, South, and West sides.
+    \item Octagonal şadırvan fountain in the exterior courtyard.
+    \item Two-zone ground plane: stone pavement around the building, tiled grass
+          extending to the scene boundary.
+\end{itemize}
+
+% -----------------------------------------------------------------------
+\section{Objective}
+The major objectives of this project are:
+\begin{itemize}
+    \item Build a visually and architecturally faithful 3D model of Hagia Sophia
+          covering both exterior massing and interior spatial hierarchy.
+    \item Implement a hybrid rendering pipeline: OpenGL 2.1 fixed-function
+          geometry with GLSL 1.20 shaders for per-pixel Blinn-Phong lighting
+          and percentage-closer-filtered shadow mapping.
+    \item Generate all 18 surface textures procedurally at runtime using Pillow
+          and NumPy, eliminating any external image asset dependency.
+    \item Provide multi-mode interactive navigation with physically based wall
+          collision detection in walk mode.
+    \item Animate environmental and structural elements (day/night cycle,
+          chandelier swing, particles) to create a living scene.
+\end{itemize}
+
+% -----------------------------------------------------------------------
+\section{Introduction}
+Hagia Sophia (Aya Sofya) is universally recognised as one of the greatest
+works of architecture.  Built in 537 CE under Emperor Justinian I, it defined
+Byzantine structural and spatial thinking for centuries.  Its central dome
+(31 m diameter, 55 m apex) rests on four massive piers through pendentive
+transitions, flanked by semi-domes and lit by a ring of 40 drum windows.
+
+This project re-creates that spatial experience as a real-time interactive
+application.  The implementation uses Python 3.10, Pygame 2 for windowing,
+and PyOpenGL for rendering.  All geometry is built procedurally from
+parameterised primitive builders (boxes, cylinders, cones, hemispheres) and
+compiled into OpenGL display lists.  A pair of GLSL shaders provides
+per-pixel Blinn-Phong shading and a 2048$\times$2048 shadow map computed
+from the sun's perspective, giving the scene convincing depth cues at
+various times of day.
+
+% -----------------------------------------------------------------------
+\section{Used Technologies}
+\begin{itemize}
+    \item \textbf{Python 3.10}: Application language, module organisation,
+          and geometry/animation logic.
+    \item \textbf{Pygame 2.x}: Window creation, OpenGL context management,
+          keyboard and mouse event handling.
+    \item \textbf{PyOpenGL (OpenGL 2.1 compatibility profile)}: Real-time
+          rendering pipeline; used in a hybrid mode combining the fixed-function
+          attribute system with GLSL 1.20 vertex/fragment shaders.
+    \item \textbf{GLSL 1.20}: Blinn-Phong per-pixel lighting shader and
+          shadow-map depth shader.  Accesses fixed-function built-ins
+          (\texttt{gl\_Vertex}, \texttt{gl\_Normal}, \texttt{gl\_FrontMaterial}).
+    \item \textbf{NumPy}: Fast array mathematics for texture pixel generation,
+          matrix construction (\texttt{look\_at}, \texttt{perspective}), and
+          vector helpers.
+    \item \textbf{Pillow (PIL)}: Procedural generation of all 18 application
+          textures (brick, stone, marble families, grass, prayer rug, etc.)
+          entirely in Python at startup.
+    \item \textbf{Framebuffer Objects (FBOs)}: Off-screen 2048$\times$2048
+          depth texture for shadow map rendering.
+\end{itemize}
+
+% -----------------------------------------------------------------------
+\section{Theory}
+
+\subsection{Rendering Pipeline}
+Each vertex passes through the standard MVP transformation:
+\[
+\mathbf{v}_{\text{clip}} =
+\mathbf{M}_{\text{proj}}\,\mathbf{M}_{\text{view}}\,\mathbf{M}_{\text{model}}\,
+\mathbf{v}_{\text{local}}
+\]
+The vertex shader also computes a shadow-space position using the light's
+view-projection matrix:
+\[
+\mathbf{v}_{\text{shadow}} =
+\mathbf{M}_{\text{bias}}\,\mathbf{M}_{\text{lightProj}}\,\mathbf{M}_{\text{lightView}}\,
+\mathbf{v}_{\text{world}}
+\]
+
+\subsection{Transformations}
+Static building geometry is compiled into OpenGL display lists at startup.
+Dynamic elements (chandelier, sun direction) use per-frame
+\texttt{glPushMatrix}/\texttt{glTranslatef}/\texttt{glRotatef} calls.
+The model matrix follows the convention:
+\[
+\mathbf{M}_{\text{model}} = \mathbf{T}\,\mathbf{R}\,\mathbf{S}
+\]
+
+\subsection{Lighting — Blinn-Phong Model}
+The fragment shader implements Blinn-Phong illumination:
+\[
+I = k_a\,I_a
+  + k_d\,I_d\,(\hat{N}\cdot\hat{L})
+  + k_s\,I_s\,(\hat{N}\cdot\hat{H})^n
+\]
+where $\hat{H} = \text{normalise}(\hat{L}+\hat{V})$ is the half-vector,
+and $n$ is the shininess exponent from the OpenGL material.
+Up to eight simultaneous light sources are driven by the
+\texttt{LightingManager} class, which animates the sun direction and colour
+over a 24-hour cycle.
+
+\subsection{Shadow Mapping with PCF}
+A two-pass render produces soft shadows:
+\begin{enumerate}
+    \item \textbf{Shadow pass}: Scene rendered from the sun's orthographic view
+          into a depth texture ($2048^2$) attached to a Framebuffer Object.
+    \item \textbf{Main pass}: For each fragment, the shadow-space coordinate
+          is compared against the depth texture using hardware Percentage-Closer
+          Filtering (\texttt{GL\_COMPARE\_R\_TO\_TEXTURE}), returning a $[0,1]$
+          shadow factor that attenuates the sun contribution.
+\end{enumerate}
+
+\subsection{Texture Mapping}
+All textures are generated at startup with Pillow.  UV coordinates are tiled
+per mesh family via a \texttt{tex\_scale} parameter.  The fragment shader
+samples \texttt{sampler2D uTex} and multiplies by material colour and
+the Blinn-Phong result.  Semi-transparent surfaces (glass window panes,
+interior light glows) use alpha blending
+(\texttt{GL\_SRC\_ALPHA, GL\_ONE\_MINUS\_SRC\_ALPHA}).
+
+\subsection{Face-Culling and Winding Order}
+Back-face culling is enabled with \texttt{GL\_FRONT\_FACE = GL\_CCW}.
+All dome and semi-dome strip generators emit vertices in the appropriate
+order per surface direction: exterior surfaces use \texttt{(phi1, phi0)}
+emission order (CCW from outside), and interior surfaces use
+\texttt{(phi0, phi1)} (CCW from inside), ensuring correct visibility without
+disabling face culling.
+
+% -----------------------------------------------------------------------
+\section{System Design and Structure}
+The project is divided into nine specialised Python modules:
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Module} & \textbf{Lines} & \textbf{Responsibility} \\
+\midrule
+\texttt{main.py}                 & 255  & Entry point, event loop \\
+\texttt{renderer.py}             & 494  & GL state, two-pass render orchestration \\
+\texttt{hagia\_sophia.py}        & 1445 & All exterior/structural geometry \\
+\texttt{interior\_decorations.py}& 664  & Mihrab, chandelier, calligraphy \\
+\texttt{camera.py}               & 283  & Walk/Fly/Orbit modes, HUD, collision \\
+\texttt{utils.py}                & 649  & Constants and primitive builders \\
+\texttt{textures.py}             & 800  & Procedural texture generation (18 textures) \\
+\texttt{lighting.py}             & 297  & 8-light system, day/night cycle, fog \\
+\texttt{shaders.py}              & 270  & GLSL programs, FBO management \\
+\bottomrule
+\end{tabular}
+\caption{Module summary}
+\end{table}
+
+\noindent Each architectural element is compiled into an OpenGL display list
+during the \texttt{build()} phase; at runtime only \texttt{glCallList} is
+needed, giving very high frame-rate geometry submission.
+
+% -----------------------------------------------------------------------
+\section{Shapes and Geometry Used}
+\begin{itemize}
+    \item \textbf{Box (\texttt{gl\_draw\_box})}: Walls, floor slabs, piers,
+          gallery floors, narthex volumes, courtyard walls, steps.
+    \item \textbf{Cylinder (\texttt{gl\_draw\_cylinder})}: Column shafts,
+          minaret necks, drum exterior ring.
+    \item \textbf{Cone (\texttt{gl\_draw\_cone})}: Minaret spires,
+          fountain dome.
+    \item \textbf{Hemisphere / Dome (\texttt{gl\_draw\_dome})}: Main central
+          dome (exterior lead-grey + interior gold mosaic), roof-ceiling
+          shallow dome.
+    \item \textbf{Partial Dome (\texttt{gl\_draw\_semi\_dome})}: Four corner
+          quarter-domes (135\textdegree{} span each) at wall height.
+    \item \textbf{Octagonal Column (\texttt{gl\_draw\_octagonal\_column})}:
+          Minaret base and shaft; fountain basin.
+    \item \textbf{Arch ring (\texttt{gl\_draw\_arch})}: Four great arches,
+          arcade arches between nave columns.
+    \item \textbf{Disk (\texttt{gl\_draw\_disk})}: Omphalion medallion,
+          fountain basin floor, balcony underside.
+    \item \textbf{Sphere sector (custom strip)}: Pendentive transitions at
+          each pier corner, drawn as azimuth-restricted spherical triangle strips.
+    \item \textbf{L-system fractal lines}: Eight deciduous trees generated
+          recursively around the building perimeter.
+\end{itemize}
+
+% -----------------------------------------------------------------------
+\section{Lighting System}
+The \texttt{LightingManager} class configures up to eight OpenGL light units:
+
+\begin{table}[H]
+\centering
+\begin{tabular}{llll}
+\toprule
+\textbf{Light} & \textbf{Type} & \textbf{Role} & \textbf{Toggle L?} \\
+\midrule
+GL\_LIGHT0 & Directional  & Sun / moon (day/night cycle)  & No  \\
+GL\_LIGHT1 & Positional   & Dome-apex warm gold fill      & Yes \\
+GL\_LIGHT2 & Positional   & Chandelier (animated position)& Yes \\
+GL\_LIGHT3 & Positional   & East apse cool fill           & Yes \\
+GL\_LIGHT4 & Positional   & West fill point               & Yes \\
+GL\_LIGHT5 & Positional   & North gallery soft white      & Yes \\
+GL\_LIGHT6 & Positional   & South gallery soft white      & Yes \\
+GL\_LIGHT7 & Positional   & Global warm ambient fill      & Yes \\
+\bottomrule
+\end{tabular}
+\caption{OpenGL light unit assignments.  ``Toggle L?'' = affected by the
+         artificial-light key binding.}
+\end{table}
+
+\noindent The sun direction, colour temperature, and intensity are computed
+from a continuously advancing \texttt{time\_of\_day} parameter. Fog density
+is set to 0.004 (\texttt{GL\_EXP}) so distant grass and trees fade
+gracefully without obscuring the near field.  The GLSL shader exposes the
+sun data as uniforms (\texttt{uSunDir}, \texttt{uSunColor},
+\texttt{uAmbientColor}) to decouple per-pixel computation from the
+fixed-function light stack.
+
+% -----------------------------------------------------------------------
+\section{Textures and Materials}
+All 18 textures are generated at application startup by
+\texttt{TextureManager.generate\_all()} in \texttt{textures.py}:
+
+\begin{table}[H]
+\centering
+\begin{tabular}{ll}
+\toprule
+\textbf{Texture key} & \textbf{Usage} \\
+\midrule
+\texttt{brick}         & Exterior walls \\
+\texttt{stone}         & Courtyard paving, narthex \\
+\texttt{marble\_white} & Drum, dome exterior, columns \\
+\texttt{marble\_green} & Gallery columns \\
+\texttt{marble\_porphyry} & Nave ground-floor columns \\
+\texttt{marble\_red}   & Pier cladding accent \\
+\texttt{marble\_floor} & Interior nave floor panels \\
+\texttt{gold\_mosaic}  & Dome interior, pendentives, great arch intrados \\
+\texttt{iznik\_tile}   & Mihrab surround \\
+\texttt{wood}          & Entrance door panels \\
+\texttt{prayer\_rug}   & Nave floor overlay \\
+\texttt{calligraphy}   & Pier face roundels \\
+\texttt{grass}         & Outer ground zone \\
+\texttt{sky}           & (Legacy; replaced by glClearColor) \\
+\texttt{omphalion}     & Central floor medallion \\
+\texttt{mosaic\_seraph}& Pendentive angel mosaics \\
+\texttt{mosaic\_deesis}& Gallery end-wall mosaic \\
+\texttt{dome\_band}    & Drum window band \\
+\bottomrule
+\end{tabular}
+\caption{Procedurally generated textures}
+\end{table}
+
+Materials are set through \texttt{glMaterialfv} calls before each display
+list:  \texttt{set\_material\_stone()}, \texttt{set\_material\_marble\_white()},
+\texttt{set\_material\_gold\_mosaic()}, etc.\ each set ambient, diffuse,
+specular, and shininess appropriate to the surface role.
+
+% -----------------------------------------------------------------------
+\section{Architectural Elements Implemented}
+
+\subsection{Ground and Site}
+The two-zone ground (\texttt{\_build\_ground}) draws a large grass quad
+first, then overdraw a stone pavement patch (80-unit radius) around the
+building.  Eight L-system trees (\texttt{\_build\_trees}) are placed at
+fixed positions using the \texttt{generate\_tree()} fractal generator.
+
+\subsection{Exterior Walls}
+\texttt{\_build\_exterior\_walls()} constructs four brick-textured box walls
+of thickness \texttt{WALL\_THICKNESS = 4.0} rising to \texttt{WALL\_HEIGHT
+= 25.0}.  Each North/South face carries two rows of seven semi-transparent
+windows drawn by \texttt{\_draw\_tympanum\_windows()}: a stone border,
+a sky-blue glass pane ($\alpha = 0.38$), and a warm golden interior glow quad.
+
+\subsection{Roof and Dome System}
+A large shallow dome (\texttt{\_build\_roof\_ceiling}) seals the building
+interior.  It springs from $y = 25$ with sphere radius $r = 37.5$ and
+$y\_\text{scale} = 0.587$, placing the apex at DRUM\_BASE $= 47$.
+Above this, the 40-window drum cylinder (\texttt{\_build\_drum\_exterior})
+rises to $y = 61$, topped by the decorative main dome
+(\texttt{\_build\_dome\_exterior} and \texttt{\_build\_dome\_interior}).
+
+\subsection{Corner Quarter-Domes}
+Four quarter-domes (\texttt{\_build\_semi\_domes}) are centred at
+$({\pm}17.5,\,25,\,{\pm}17.5)$, spring from $y = 25$, and each span
+$135^\circ$ of a sphere of radius 20.  Their centres are placed inside the
+nave so the concave gold-mosaic interior faces the nave and the convex
+lead-grey exterior faces the corner walls.
+
+\subsection{Minarets}
+\texttt{\_build\_minarets()} places four octagonal minarets at the building
+corners.  Each minaret is assembled by \texttt{\_draw\_single\_minaret()}
+from: octagonal stone base, tapered octagonal shaft up to the highest
+balcony, one or two \c{s}erefe balconies with muqarnas corbel rings and
+marble railings, a cylindrical neck, and a conical spire.
+
+\subsection{Interior Structure}
+\begin{itemize}
+    \item \textbf{Piers} (\texttt{\_build\_piers}): Four $8 \times 8$ marble
+          piers at $(\pm 20,\,0,\,\pm 20)$ rising to $y = 40$.
+    \item \textbf{Great Arches} (\texttt{\_build\_great\_arches}): Four
+          semicircular arches spanning between pier pairs at $y = 25$,
+          radius $= 22$, crowning at $y = 47$.
+    \item \textbf{Pendentives} (\texttt{\_build\_pendentives}): Spherical
+          triangle strips centred at pier tops filling the corners between
+          arches from $y = 25$ to $y = 47$.
+    \item \textbf{Nave Columns} (\texttt{\_build\_nave\_columns}): 16 ground-floor
+          porphyry columns and 16 gallery green-marble columns at
+          $x = \pm 29$ (NAVE\_COL\_X\_OFFSET).
+    \item \textbf{Gallery} (\texttt{\_build\_gallery}): Marble floor slabs
+          at $y = 9.5$ on North, South, and West sides, with 1-unit
+          marble parapet.
+\end{itemize}
+
+\subsection{Mihrab and Chandelier}
+The mihrab (\texttt{\_build\_mihrab} in \texttt{interior\_decorations.py})
+is positioned on the inner South wall face at $x = -33.5$, with an arched
+Iznik-tiled niche and calligraphy panel.  The chandelier
+(\texttt{\_build\_chandelier\_frame}) hangs at the nave centre; at runtime
+the \texttt{AnimationManager} applies a sinusoidal angular swing about the
+suspension point.
+
+\subsection{Narthex}
+\texttt{\_build\_narthex()} creates the inner narthex (depth 10) and outer
+narthex (depth 5) as marble/stone boxes.  The Imperial Gate is a large
+arched doorway with gold-mosaic lunette.  The entrance door is a timber
+double-door with stone frame and semicircular arch.
+
+% -----------------------------------------------------------------------
+\section{User Interaction}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{ll}
+\toprule
+\textbf{Control} & \textbf{Function} \\
+\midrule
+\textbf{W / A / S / D}  & Move forward / left / backward / right \\
+\textbf{Mouse move}      & Look (yaw + pitch) \\
+\textbf{V}               & Toggle Walk $\leftrightarrow$ Fly mode \\
+\textbf{O}               & Toggle Orbit mode (arc-ball around target) \\
+\textbf{T}               & Start guided tour (automated waypoints) \\
+\textbf{Space}           & Advance to next tour waypoint \\
+\textbf{H}               & Toggle controls help overlay \\
+\textbf{M}               & Toggle mini-map \\
+\textbf{F}               & Toggle fullscreen \\
+\textbf{G}               & Toggle atmospheric fog \\
+\textbf{L}               & Toggle interior artificial lights ON / OFF \\
+\textbf{P}               & Pause / resume all animations \\
+\textbf{ESC}             & Quit application \\
+\bottomrule
+\end{tabular}
+\caption{Main interaction controls}
+\end{table}
+
+% -----------------------------------------------------------------------
+\section{Design Codes}
+This section maps key architectural systems to their source files and
+approximate line ranges.
+
+\subsection{Dome System}
+
+\begin{enumerate}
+    \item \textbf{Roof-ceiling enclosing dome}
+    \begin{itemize}
+        \item \textbf{Function:} \texttt{\_build\_roof\_ceiling()} in
+              \texttt{hagia\_sophia.py} (lines~540--584).
+        \item \textbf{Geometry:} \texttt{gl\_draw\_dome()} called twice —
+              exterior at radius $r = 37.5$, interior at $r - 0.5$ with
+              \texttt{inward=True}; stacks/slices = 16/32.
+        \item \textbf{Key variables:}
+              \texttt{roof\_r = NAVE\_WIDTH / 2 = 37.5},
+              \texttt{roof\_yscale = (DRUM\_BASE - WALL\_HEIGHT) / roof\_r}
+              $\approx 0.587$.
+        \item \textbf{Texture:} exterior uses \texttt{marble\_white};
+              interior uses \texttt{gold\_mosaic}.
+    \end{itemize}
+
+    \item \textbf{Main decorative dome}
+    \begin{itemize}
+        \item \textbf{Functions:} \texttt{\_build\_dome\_exterior()} and
+              \texttt{\_build\_dome\_interior()} (lines~590--810).
+        \item \textbf{Geometry:} \texttt{gl\_draw\_dome()} with
+              \texttt{radius = DOME\_RADIUS},
+              stacks/slices = 24/48, \texttt{y\_scale} giving the
+              characteristic Hagia Sophia dome curvature.
+        \item \textbf{Drum:} \texttt{\_build\_drum\_exterior()} — cylinder
+              from $y = \text{DRUM\_BASE}$ to $\text{DRUM\_BASE} +
+              \text{DRUM\_HEIGHT}$ with 40 arched window slots.
+    \end{itemize}
+
+    \item \textbf{Corner quarter-domes}
+    \begin{itemize}
+        \item \textbf{Function:} \texttt{\_build\_semi\_domes()} (lines~813--861).
+        \item \textbf{Key variables:}
+              \texttt{r = SEMI\_DOME\_RADIUS = 20.0},
+              \texttt{yb = WALL\_HEIGHT = 25.0},
+              \texttt{ys = 0.40},
+              \texttt{ic = hw - r = 17.5}.
+        \item \textbf{Angle spans:} each dome spans $135^\circ$, centred
+              on its diagonal ($45^\circ$, $135^\circ$, $225^\circ$, $315^\circ$).
+        \item \textbf{Winding fix:} \texttt{gl\_draw\_semi\_dome} uses
+              \texttt{phi\_pair = (phi1, phi0) if not inward else (phi0, phi1)}
+              (in \texttt{utils.py}, lines~417--447) to ensure correct
+              CCW winding for face culling in both directions.
+    \end{itemize}
+\end{enumerate}
+
+\subsection{Lighting and Shadow Shaders}
+
+\begin{itemize}
+    \item \textbf{Shader source:} \texttt{shaders.py} (lines~1--270).
+    \item \textbf{Depth pass shaders} (\texttt{\_DEPTH\_VS},
+          \texttt{\_DEPTH\_FS}): minimal programs that transform geometry
+          to light-clip space and write depth.
+    \item \textbf{Main shaders} (\texttt{\_MAIN\_VS}, \texttt{\_MAIN\_FS}):
+          Blinn-Phong with shadow look-up.  Key uniforms:
+          \texttt{uSunDir}, \texttt{uSunColor}, \texttt{uAmbientColor},
+          \texttt{uShadowMap} (sampler2DShadow),
+          \texttt{uLightSpaceMVP}, \texttt{uFogDensity}.
+    \item \textbf{FBO creation:} \texttt{Renderer.\_create\_shadow\_fbo()}
+          (renderer.py, lines~155--190) — depth texture with
+          \texttt{GL\_COMPARE\_R\_TO\_TEXTURE} for hardware PCF.
+    \item \textbf{Two-pass render:} \texttt{\_render\_modern()} (renderer.py,
+          lines~260--380) — shadow pass followed by main pass with
+          shadow texture bound to unit 1.
+\end{itemize}
+
+\subsection{Camera and Collision}
+
+\begin{itemize}
+    \item \textbf{Module:} \texttt{camera.py} (lines~1--283).
+    \item \textbf{Modes:} \texttt{CameraMode.WALK}, \texttt{FLY}, \texttt{ORBIT}
+          controlled by \texttt{Camera.set\_mode()}.
+    \item \textbf{Collision:} \texttt{\_apply\_wall\_collision()} implements
+          AABB push-out against building walls in walk mode.  An entrance-door
+          gap in the AABB allows passage through the narthex.
+    \item \textbf{HUD:} \texttt{\_begin\_2d()} / \texttt{\_end\_2d()}
+          switch to orthographic projection for drawing text overlays; calls
+          \texttt{glUseProgram(0)} to ensure fixed-function text rendering.
+\end{itemize}
+
+\subsection{Procedural Texture Generation}
+
+\begin{itemize}
+    \item \textbf{Module:} \texttt{textures.py} (lines~1--800).
+    \item \textbf{Entry point:} \texttt{TextureManager.generate\_all()} creates
+          all 18 \texttt{PIL.Image} objects and uploads them via
+          \texttt{glTexImage2D}.
+    \item \textbf{Key generators:} \texttt{gen\_brick()} (lines~78--140),
+          \texttt{gen\_stone()} (lines~142--175),
+          \texttt{gen\_marble\_white()} / \texttt{gen\_marble\_green()}
+          (lines~178--260), \texttt{gen\_gold\_mosaic()} (lines~263--320),
+          \texttt{gen\_grass()} (lines~430--460),
+          \texttt{gen\_prayer\_rug()} (lines~562--620).
+    \item Each generator uses NumPy for fast noise and pattern arithmetic
+          before converting to an OpenGL-compatible byte array.
+\end{itemize}
+
+\subsection{Minarets}
+
+\begin{itemize}
+    \item \textbf{Function:} \texttt{\_draw\_single\_minaret()}
+          (hagia\_sophia.py, lines~944--1060).
+    \item \textbf{Geometry:} octagonal column for base
+          (\texttt{gl\_draw\_octagonal\_column}), same for shaft,
+          cylinder for neck (\texttt{gl\_draw\_cylinder}),
+          cone for spire (\texttt{gl\_draw\_cone}).
+    \item \textbf{Balconies:} per-height loop draws muqarnas corbel ring,
+          flat disk, and 16-segment railing cylinder.
+    \item \textbf{Key constants:} \texttt{MINARET\_POSITIONS},
+          \texttt{MINARET\_SEREFE}, \texttt{MINARET\_HEIGHT = 82},
+          \texttt{MINARET\_SPIRE\_H = 8} (in \texttt{utils.py}).
+\end{itemize}
+
+\subsection{Artificial Interior Light Toggle}
+
+\begin{itemize}
+    \item \textbf{Module:} \texttt{lighting.py} — flag \texttt{Lighting.artificial\_lights\_on}
+          (boolean, default \texttt{True}).
+    \item \textbf{Toggle method:} \texttt{Lighting.toggle\_artificial\_lights()} —
+          flips the flag and returns the new state.
+    \item \textbf{Fixed-function path:} \texttt{\_apply\_interior\_lights()} checks
+          the flag.  When \texttt{False} it calls \texttt{glDisable(gl\_light)} for
+          every entry in \texttt{\_interior\_lights} (GL\_LIGHT1 through GL\_LIGHT7)
+          and returns early.  When \texttt{True} it calls \texttt{glEnable(gl\_light)}
+          before applying positions and colours, so a subsequent toggle-on
+          always restores the lights correctly.
+    \item \textbf{Modern-GL (shader) path:} \texttt{get\_interior\_lights()} returns
+          an empty list when the flag is \texttt{False}, causing the renderer to
+          set \texttt{u\_num\_lights = 0} and skip all point-light accumulation in
+          the fragment shader.
+    \item \textbf{Key binding:} \texttt{K\_l} in \texttt{main.py \_handle\_key()}
+          calls \texttt{lighting.toggle\_artificial\_lights()} and prints the new
+          state to the console.
+    \item \textbf{HUD indicator:} \texttt{hud.py \_draw\_light\_indicator(lights\_on)}
+          draws a filled amber circle with a warm halo when ON, or a dim grey
+          circle when OFF, plus a ``Lights: ON/OFF [L]'' text label below the
+          FPS counter.  The \texttt{render()} signature was extended to accept an
+          optional \texttt{lighting} parameter.
+    \item \textbf{Visual effect:} At night the toggle is highly dramatic — the
+          interior switches between a warm amber prayer-hall atmosphere (oil lamps
+          + chandelier) and near-total darkness lit only by the moonlight
+          directional (LIGHT0).  During the day the artificial lights add a warm
+          fill that enriches the gold mosaic reflections.
+\end{itemize}
+
+\subsection{Animation System}
+
+\begin{itemize}
+    \item \textbf{Module:} \texttt{animation.py}.
+    \item \textbf{Day/night cycle:} advances \texttt{time\_of\_day} each
+          frame; \texttt{LightingManager.update()} recomputes sun elevation
+          angle, mixes sky colours, and calls
+          \texttt{glLightfv(GL\_LIGHT0, GL\_POSITION, ...)}.
+    \item \textbf{Chandelier swing:} \texttt{AnimationManager.chandelier\_angle}
+          follows $A \sin(\omega t)$ with $A = 5^\circ$; applied via
+          \texttt{glRotatef} in the renderer before \texttt{glCallList}.
+    \item \textbf{Particles:} candle-smoke particle system emits from interior
+          light positions; positions integrated with upward drift and Gaussian
+          horizontal spread.
+    \item \textbf{Guided tour:} list of camera waypoints cycled automatically
+          with smooth \texttt{slerp}/\texttt{lerp} interpolation.
+\end{itemize}
+
+% -----------------------------------------------------------------------
+\section{Discussion}
+The primary challenge in this project was maintaining visual correctness
+simultaneously in the exterior and interior views while using a single
+display-list geometry set.  The hybrid fixed-function/GLSL pipeline required
+careful state management: display lists capture \texttt{glMaterialfv} calls,
+but shader uniforms must be set separately each frame.  Several iterations
+were needed to stabilise the shadow matrix computation (orthographic
+projection covering the full scene, bias matrix to avoid self-shadowing).
+
+Face-culling presented a subtle problem: the \texttt{gl\_draw\_dome}
+triangle strip generator produced CW-wound triangles when viewed from
+outside (above), making domes invisible from orbit camera.  Analysis of the
+GL\_TRIANGLE\_STRIP ordering formula confirmed that emitting the equator-side
+vertex ($\phi_1$) before the apex-side vertex ($\phi_0$) per strip produces
+consistently CCW winding from outside, while the original $(\phi_0, \phi_1)$
+order works correctly for inward-facing surfaces.
+
+The semi-transparent window panes required rendering order care: opaque
+geometry is drawn first, then transparent quads with depth writes disabled,
+ensuring correct alpha compositing without artefacts.
+
+% -----------------------------------------------------------------------
+\section{Conclusion}
+This project demonstrates a complete Python/PyOpenGL architectural
+visualization pipeline covering procedural geometry generation, GLSL
+shader integration for per-pixel Blinn-Phong lighting and shadow mapping,
+procedural texture synthesis with Pillow, multi-mode interactive navigation,
+and real-time animation.  The resulting scene faithfully reproduces the
+spatial hierarchy of Hagia Sophia — its central dome resting on four great
+arches, flanked by corner quarter-domes, all visible from both exterior
+flyover and first-person interior walkthrough.  The modular codebase
+provides a strong foundation for further extensions such as physically-based
+materials (PBR), dynamic time-of-day reflections, or VR integration.
+
+% -----------------------------------------------------------------------
+\section*{References}
+\begin{enumerate}
+    \item PyOpenGL Documentation. \url{https://pyopengl.sourceforge.net/}
+    \item LearnOpenGL. \url{https://learnopengl.com/}
+    \item Pygame Documentation. \url{https://www.pygame.org/docs/}
+    \item Pillow (PIL Fork) Documentation. \url{https://pillow.readthedocs.io/}
+    \item E.~Angel and D.~Shreiner, \textit{Interactive Computer Graphics},
+          7th ed., Pearson.
+    \item R.~J.~Mainstone, \textit{Hagia Sophia: Architecture, Structure and
+          Liturgy of Justinian's Great Church}, Thames \& Hudson, 1988.
+    \item OpenGL 2.1 Reference Pages.
+          \url{https://registry.khronos.org/OpenGL-Refpages/gl2.1/}
+\end{enumerate}
+
+% -----------------------------------------------------------------------
+\section*{Screenshots}
+Add your rendered screenshots before final submission.
+
+\begin{figure}[H]
+    \centering
+    \fbox{\parbox[c][2.2in][c]{0.85\linewidth}{\centering
+        Exterior orbit view --- main dome, drum, corner quarter-domes,\\
+        minarets, and stone pavement}}
+    \caption{Exterior view of the Hagia Sophia 3D model}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \fbox{\parbox[c][2.2in][c]{0.85\linewidth}{\centering
+        Interior view --- gold-mosaic dome ceiling, nave columns,\\
+        great arches, marble floor, and chandelier}}
+    \caption{Interior view with dome hierarchy and liturgical elements}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \fbox{\parbox[c][2.2in][c]{0.85\linewidth}{\centering
+        Day/night cycle comparison --- midday strong shadows vs\\
+        evening warm lighting from interior chandelier}}
+    \caption{Day/night lighting cycle demonstration}
+\end{figure}
+
+\end{document}

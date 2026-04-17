@@ -1126,7 +1126,17 @@ class HagiaSophia:
     def _build_piers(self):
         """
         Four massive square piers (8×8 units) clad in white marble.
-        They rise from the floor to pendentive level (~40 m).
+
+        Each pier has:
+          • A marble shaft rising to ph_shaft = 33 m.
+          • A curved cap whose surface follows the enclosing roof-dome equation
+            y = roof_cy + roof_r * roof_yscale * sqrt(1 - (d/roof_r)²).
+            This makes the cap geometry a fragment of the actual dome surface:
+            the inward corner (closer to dome axis) is tallest and the outward
+            corner (farthest) is shortest, giving an arch-curve cross-section on
+            every face of the pier that mimics the dome's curvature.
+          • 4 side-filler strips connecting the flat shaft top to the curved cap.
+
         Calligraphy roundels hang on their faces.
         """
         lid = glGenLists(1)
@@ -1135,8 +1145,23 @@ class HagiaSophia:
         glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_white'))
         set_material_marble_white()
 
-        ps  = PIER_SIZE / 2.0   # half-size
-        ph  = PIER_H
+        ps       = PIER_SIZE / 2.0   # half-size = 4.0
+        ph_shaft = 33.0              # shaft height (increased from 28)
+        n        = 8                 # grid resolution for curved cap
+
+        # Roof-dome surface parameters (must match _build_roof_ceiling)
+        roof_r  = NAVE_WIDTH / 2.0                          # 37.5
+        roof_cy = WALL_HEIGHT                               # 25.0
+        roof_ys = (DRUM_BASE - WALL_HEIGHT) / roof_r        # ≈ 0.587
+
+        def cap_y(hx, hz):
+            """Dome surface height at world (hx, hz), floored to ph_shaft."""
+            d = math.sqrt(hx * hx + hz * hz)
+            if d >= roof_r:
+                return ph_shaft
+            return max(ph_shaft,
+                       roof_cy + roof_r * roof_ys
+                       * math.sqrt(1.0 - (d / roof_r) ** 2))
 
         pier_positions = [
             ( PIER_OFFSET,  PIER_OFFSET),   # NE
@@ -1146,7 +1171,78 @@ class HagiaSophia:
         ]
 
         for px, pz in pier_positions:
-            gl_draw_box(px - ps, 0, pz - ps, px + ps, ph, pz + ps, tex_scale=5.0)
+            # ── Shaft ──────────────────────────────────────────────────
+            gl_draw_box(px - ps, 0, pz - ps, px + ps, ph_shaft, pz + ps,
+                        tex_scale=5.0)
+
+            glDisable(GL_TEXTURE_2D)
+
+            # ── Curved top cap (grid of quads following dome surface) ──
+            # Normal is approximately +Y for this shallow curved surface.
+            glNormal3f(0, 1, 0)
+            for i in range(n):
+                x0 = px - ps + (2.0 * ps * i)       / n
+                x1 = px - ps + (2.0 * ps * (i + 1)) / n
+                for j in range(n):
+                    z0 = pz - ps + (2.0 * ps * j)       / n
+                    z1 = pz - ps + (2.0 * ps * (j + 1)) / n
+                    y00 = cap_y(x0, z0)
+                    y10 = cap_y(x1, z0)
+                    y11 = cap_y(x1, z1)
+                    y01 = cap_y(x0, z1)
+                    glBegin(GL_QUADS)
+                    glVertex3f(x0, y00, z0)
+                    glVertex3f(x0, y01, z1)
+                    glVertex3f(x1, y11, z1)
+                    glVertex3f(x1, y10, z0)
+                    glEnd()
+
+            # ── Side filler strips (shaft-top → curved cap edge) ───────
+            # Winding orders derived so outward normal is correct for each face.
+
+            # +X face (normal +X): z increases, bottom vertex before top
+            glBegin(GL_TRIANGLE_STRIP)
+            glNormal3f(1, 0, 0)
+            for j in range(n + 1):
+                z  = pz - ps + (2.0 * ps * j) / n
+                yt = cap_y(px + ps, z)
+                glVertex3f(px + ps, ph_shaft, z)
+                glVertex3f(px + ps, yt,       z)
+            glEnd()
+
+            # -X face (normal -X): z decreases, bottom vertex before top
+            glBegin(GL_TRIANGLE_STRIP)
+            glNormal3f(-1, 0, 0)
+            for j in range(n + 1):
+                z  = pz + ps - (2.0 * ps * j) / n
+                yt = cap_y(px - ps, z)
+                glVertex3f(px - ps, ph_shaft, z)
+                glVertex3f(px - ps, yt,       z)
+            glEnd()
+
+            # +Z face (normal +Z): x decreases, bottom vertex before top
+            glBegin(GL_TRIANGLE_STRIP)
+            glNormal3f(0, 0, 1)
+            for i in range(n + 1):
+                x  = px + ps - (2.0 * ps * i) / n
+                yt = cap_y(x, pz + ps)
+                glVertex3f(x, ph_shaft, pz + ps)
+                glVertex3f(x, yt,       pz + ps)
+            glEnd()
+
+            # -Z face (normal -Z): x increases, bottom vertex before top
+            glBegin(GL_TRIANGLE_STRIP)
+            glNormal3f(0, 0, -1)
+            for i in range(n + 1):
+                x  = px - ps + (2.0 * ps * i) / n
+                yt = cap_y(x, pz - ps)
+                glVertex3f(x, ph_shaft, pz - ps)
+                glVertex3f(x, yt,       pz - ps)
+            glEnd()
+
+            glEnable(GL_TEXTURE_2D)
+            glBindTexture(GL_TEXTURE_2D, self.tm.get('marble_white'))
+            set_material_marble_white()
 
         # Calligraphy roundels on pier faces (at 20 m height)
         glBindTexture(GL_TEXTURE_2D, self.tm.get('calligraphy'))

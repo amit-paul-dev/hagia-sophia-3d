@@ -12,6 +12,10 @@ Eight light sources are used:
   LIGHT6  South gallery    (soft white)
   LIGHT7  Global ambient   (dim directional, always on)
 
+LIGHT1-7 are the «artificial» interior lights that can be toggled on/off
+at runtime via toggle_artificial_lights().  When off, only the sun/moon
+(LIGHT0) illuminates the scene, making the interior dramatically darker.
+
 Material properties are set via glMaterialfv per mesh in hagia_sophia.py /
 interior_decorations.py (using the set_material_* helpers in utils.py).
 """
@@ -48,6 +52,9 @@ class Lighting:
         self.fog_color   = [0.65, 0.70, 0.80, 1.0]
         self.night_boost = 1.0    # Multiplier for interior lights (night = 3×)
         self.sky_color   = (0.45, 0.60, 0.85, 1.0)   # updated by animation
+
+        # Artificial interior lights toggle (GL_LIGHT1 … GL_LIGHT7)
+        self.artificial_lights_on = True
 
         # Fixed interior light positions
         self._interior_lights = [
@@ -153,9 +160,19 @@ class Lighting:
 
     # ------------------------------------------------------------------
     def _apply_interior_lights(self, night_boost=1.0):
-        """Apply fixed interior light positions and night-boosted colours."""
-        for i, (gl_light, pos, amb, diff, spec, c, lin, quad) in \
-                enumerate(self._interior_lights):
+        """Apply fixed interior light positions and night-boosted colours.
+
+        When artificial_lights_on is False every interior light unit is
+        disabled so only the sun/moon (LIGHT0) contributes, producing a
+        dramatically darker interior.
+        """
+        if not self.artificial_lights_on:
+            for (gl_light, *_rest) in self._interior_lights:
+                glDisable(gl_light)
+            return
+
+        for (gl_light, pos, amb, diff, spec, c, lin, quad) in self._interior_lights:
+            glEnable(gl_light)          # re-enable after a previous toggle-off
             b = night_boost
             glLightfv(gl_light, GL_POSITION, pos + [1.0])  # w=1 → point
             glLightfv(gl_light, GL_AMBIENT,  [v * b for v in amb] + [1.0])
@@ -164,6 +181,15 @@ class Lighting:
             glLightf(gl_light,  GL_CONSTANT_ATTENUATION,   c)
             glLightf(gl_light,  GL_LINEAR_ATTENUATION,     lin)
             glLightf(gl_light,  GL_QUADRATIC_ATTENUATION,  quad)
+
+    # ------------------------------------------------------------------
+    def toggle_artificial_lights(self):
+        """Toggle all interior artificial lights (LIGHT1-7) on or off.
+
+        Returns the new state (True = on).
+        """
+        self.artificial_lights_on = not self.artificial_lights_on
+        return self.artificial_lights_on
 
     # ------------------------------------------------------------------
     def update_chandelier_position(self, pos):
@@ -232,9 +258,15 @@ class Lighting:
 
     def get_interior_lights(self):
         """
-        Return list of dicts for each point light (position, colour,
+        Return list of dicts for each active point light (position, colour,
         attenuation), with night_boost already applied to colour.
+
+        Returns an empty list when artificial_lights_on is False so the
+        modern-GL shader path skips all point-light contributions.
         """
+        if not self.artificial_lights_on:
+            return []
+
         b = self.night_boost
         result = []
         for (gl_light, pos, amb, diff, spec, c, lin, quad) in self._interior_lights:

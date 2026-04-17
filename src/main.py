@@ -163,7 +163,7 @@ def main():
 
         # ── Render ────────────────────────────────────────────
         renderer.render_frame(camera, lighting, animations, texture_manager)
-        hud.render(fps, camera, animations)
+        hud.render(fps, camera, animations, lighting)
 
         pygame.display.flip()
 
@@ -206,6 +206,11 @@ def _handle_key(event, camera, lighting, animations, hud,
     elif key == K_SPACE:
         if animations.guided_tour.active:
             animations.guided_tour.advance()
+
+    elif key == K_l:
+        on = lighting.toggle_artificial_lights()
+        state = "ON" if on else "OFF"
+        print(f"Interior artificial lights: {state}")
 
     elif key == K_g:
         lighting.toggle_fog()
